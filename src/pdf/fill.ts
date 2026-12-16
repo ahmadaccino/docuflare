@@ -1,0 +1,384 @@
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import type { PDFFont, PDFPage, RGB } from 'pdf-lib';
+import type { FieldArea, TemplateField, FieldValue, FieldValues } from '@shared/types';
+import { base64Decode } from '../lib';
+
+export interface FillDocument {
+  id: string;
+  bytes: Uint8Array;
+}
+
+export interface AuditSubmitter {
+  roleName: string;
+  name: string;
+  email: string | null;
+  status: string;
+  openedAt: string | null;
+  completedAt: string | null;
+  ip: string | null;
+}
+
+export interface AuditEventLine {
+  type: string;
+  detail: string;
+  createdAt: string;
+}
+
+export interface AuditInfo {
+  submissionId: string;
+  submissionName: string;
+  templateName: string;
+  createdAt: string;
+  completedAt: string | null;
+  submitters: AuditSubmitter[];
+  events: AuditEventLine[];
+  sourceDocumentNames: string[];
+}
+
+const INK = rgb(0.07, 0.09, 0.15);
+const MUTED = rgb(0.42, 0.45, 0.5);
+const ACCENT = rgb(0.31, 0.27, 0.9);
+
+const WIN_ANSI_REPLACEMENTS: Record<string, string> = {
+  '\u2018': "'",
+  '\u2019': "'",
+  '\u201A': "'",
+  '\u201C': '"',
+  '\u201D': '"',
+  '\u201E': '"',
+  '\u2013': '-',
+  '\u2014': '-',
+  '\u2026': '...',
+  '\u00A0': ' ',
+  '\u2022': '-',
+};
+
+/** Keep only characters the StandardFonts (WinAnsi) can encode. */
+export function sanitizeForWinAnsi(text: string): string {
+  let out = '';
+  for (const ch of text) {
+    const mapped = WIN_ANSI_REPLACEMENTS[ch];
+    if (mapped !== undefined) {
+      out += mapped;
+      continue;
+    }
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp === 9 || cp === 10 || cp === 13) {
+      out += ' ';
+      continue;
+    }
+    if (cp >= 32 && cp <= 126) {
+      out += ch;
+      continue;
+    }
+    // Latin-1 supplement (WinAnsi mostly matches Latin-1 here), skip undefined slots.
+    if (cp >= 160 && cp <= 255) {
+      out += ch;
+      continue;
+    }
+  }
+  return out;
+}
+
+export function decodePngDataUrl(dataUrl: string): Uint8Array | null {
+  const match = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+  if (!match?.[1]) return null;
+  try {
+    const bytes = base64Decode(match[1]);
+    const pngMagic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    if (bytes.length < 16) return null;
+    for (let i = 0; i < pngMagic.length; i++) {
+      if (bytes[i] !== pngMagic[i]) return null;
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+export function formatDateValue(value: string): string {
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!iso) return value;
+  return `${iso[2]}/${iso[3]}/${iso[1]}`;
+}
+
+interface Box {
+  x: number;
+  yBottom: number;
+  w: number;
+  h: number;
+}
+
+function boxFor(page: PDFPage, area: FieldArea): Box {
+  const { width, height } = page.getSize();
+  return {
+    x: area.x * width,
+    yBottom: height - (area.y + area.h) * height,
+    w: area.w * width,
+    h: area.h * height,
+  };
+}
+
+function drawFittedText(page: PDFPage, rawText: string, box: Box, font: PDFFont): void {
+  const text = sanitizeForWinAnsi(rawText.trim());
+  if (!text) return;
+  const padding = Math.min(2, box.w * 0.05, box.h * 0.1);
+  const maxWidth = Math.max(1, box.w - padding * 2);
+  const maxHeight = Math.max(1, box.h - padding * 2);
+  let size = Math.min(maxHeight * 0.95, 18);
+  const measured = font.widthOfTextAtSize(text, size);
+  if (measured > maxWidth) size = Math.max(4, (size * maxWidth) / measured);
+  const textHeight = font.heightAtSize(size);
+  const y = box.yBottom + padding + Math.max(0, (maxHeight - textHeight) / 2);
+  page.drawText(text, {
+    x: box.x + padding,
+    y,
+    size,
+    font,
+    color: INK,
+    maxWidth: maxWidth + 0.5,
+  });
+}
+
+function drawCheck(page: PDFPage, box: Box): void {
+  const thickness = Math.max(1, Math.min(box.w, box.h) * 0.11);
+  page.drawLine({
+    start: { x: box.x + box.w * 0.16, y: box.yBottom + box.h * 0.46 },
+    end: { x: box.x + box.w * 0.4, y: box.yBottom + box.h * 0.16 },
+    thickness,
+    color: INK,
+  });
+  page.drawLine({
+    start: { x: box.x + box.w * 0.4, y: box.yBottom + box.h * 0.16 },
+    end: { x: box.x + box.w * 0.86, y: box.yBottom + box.h * 0.84 },
+    thickness,
+    color: INK,
+  });
+}
+
+async function drawField(
+  out: PDFDocument,
+  page: PDFPage,
+  area: FieldArea,
+  field: TemplateField,
+  value: FieldValue,
+  font: PDFFont,
+): Promise<void> {
+  const box = boxFor(page, area);
+  if (field.type === 'signature' || field.type === 'initials') {
+    if (!value.imageDataUrl) return;
+    const png = decodePngDataUrl(value.imageDataUrl);
+    if (!png) return;
+    const image = await out.embedPng(png);
+    const scale = Math.min(box.w / image.width, box.h / image.height);
+    const drawW = image.width * scale;
+    const drawH = image.height * scale;
+    page.drawImage(image, {
+      x: box.x + (box.w - drawW) / 2,
+      y: box.yBottom + (box.h - drawH) / 2,
+      width: drawW,
+      height: drawH,
+    });
+    return;
+  }
+  if (field.type === 'checkbox') {
+    if (value.checked) drawCheck(page, box);
+    return;
+  }
+  if (field.type === 'date') {
+    if (value.text) drawFittedText(page, formatDateValue(value.text), box, font);
+    return;
+  }
+  if (value.text) drawFittedText(page, value.text, box, font);
+}
+
+interface AuditBlock {
+  text: string;
+  font: PDFFont;
+  size: number;
+  color: RGB;
+  gapBefore: number;
+  indent: number;
+}
+
+function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
+  const paragraphs = text.split('\n');
+  const lines: string[] = [];
+  for (const paragraph of paragraphs) {
+    const words = paragraph.split(/\s+/).filter(Boolean);
+    if (words.length === 0) {
+      lines.push('');
+      continue;
+    }
+    let current = '';
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (font.widthOfTextAtSize(candidate, size) <= maxWidth || !current) {
+        current = candidate;
+      } else {
+        lines.push(current);
+        current = word;
+      }
+    }
+    if (current) lines.push(current);
+  }
+  return lines;
+}
+
+function addAuditPages(pdf: PDFDocument, bold: PDFFont, regular: PDFFont, audit: AuditInfo): void {
+  const pageWidth = 612;
+  const pageHeight = 792;
+  const marginX = 54;
+  const top = pageHeight - 54;
+  const bottom = 64;
+  const maxWidth = pageWidth - marginX * 2;
+
+  let page = pdf.addPage([pageWidth, pageHeight]);
+  let y = top;
+  let pageNumber = 1;
+
+  const startPage = (): void => {
+    if (pageNumber > 1) {
+      page.drawText('DocuSeal Cloud — Audit Trail (continued)', {
+        x: marginX,
+        y: pageHeight - 34,
+        size: 8,
+        font: regular,
+        color: MUTED,
+      });
+    }
+    page.drawLine({
+      start: { x: marginX, y: 44 },
+      end: { x: pageWidth - marginX, y: 44 },
+      thickness: 0.5,
+      color: rgb(0.85, 0.87, 0.9),
+    });
+    page.drawText(`Page ${pageNumber}`, {
+      x: pageWidth - marginX - 34,
+      y: 30,
+      size: 8,
+      font: regular,
+      color: MUTED,
+    });
+    page.drawText('Generated by DocuSeal Cloud — a Cloudflare-native port of DocuSeal', {
+      x: marginX,
+      y: 30,
+      size: 8,
+      font: regular,
+      color: MUTED,
+    });
+  };
+
+  const ensureSpace = (needed: number): void => {
+    if (y - needed < bottom) {
+      pageNumber += 1;
+      page = pdf.addPage([pageWidth, pageHeight]);
+      y = top;
+      startPage();
+    }
+  };
+
+  const drawBlock = (block: AuditBlock): void => {
+    const safe = sanitizeForWinAnsi(block.text);
+    const lines = wrapText(safe, block.font, block.size, maxWidth - block.indent);
+    const lineHeight = block.size * 1.35;
+    for (const line of lines) {
+      ensureSpace(lineHeight);
+      y -= block.gapBefore;
+      page.drawText(line, {
+        x: marginX + block.indent,
+        y: y - block.size,
+        size: block.size,
+        font: block.font,
+        color: block.color,
+      });
+      y -= lineHeight;
+    }
+  };
+
+  const add = (
+    text: string,
+    options: { bold?: boolean; size?: number; color?: RGB; gapBefore?: number; indent?: number } = {},
+  ): void => {
+    drawBlock({
+      text,
+      font: options.bold ? bold : regular,
+      size: options.size ?? 10,
+      color: options.color ?? INK,
+      gapBefore: options.gapBefore ?? 0,
+      indent: options.indent ?? 0,
+    });
+  };
+
+  startPage();
+  add('AUDIT TRAIL', { bold: true, size: 20, color: ACCENT });
+  add('Certificate of completion and signing history', { size: 10, color: MUTED, gapBefore: 2 });
+
+  add('DOCUMENT', { bold: true, size: 9.5, color: MUTED, gapBefore: 22 });
+  add(`Submission: ${audit.submissionName}`, { size: 11, bold: true, gapBefore: 4 });
+  add(`Submission ID: ${audit.submissionId}`, { size: 9.5, gapBefore: 2 });
+  add(`Template: ${audit.templateName}`, { size: 9.5, gapBefore: 2 });
+  add(`Created: ${audit.createdAt}`, { size: 9.5, gapBefore: 2 });
+  add(`Completed: ${audit.completedAt ?? 'Not completed'}`, { size: 9.5, gapBefore: 2 });
+  add(`Source documents: ${audit.sourceDocumentNames.join(', ') || 'None'}`, { size: 9.5, gapBefore: 2 });
+
+  add('SIGNERS', { bold: true, size: 9.5, color: MUTED, gapBefore: 22 });
+  if (audit.submitters.length === 0) {
+    add('No signers recorded.', { size: 9.5, gapBefore: 4 });
+  }
+  audit.submitters.forEach((signer, index) => {
+    add(`${index + 1}. ${signer.roleName} — ${signer.name}`, { bold: true, size: 10.5, gapBefore: 10 });
+    add(`Email: ${signer.email ?? 'Not provided'}`, { size: 9.5, gapBefore: 2, indent: 12 });
+    add(`Status: ${signer.status}`, { size: 9.5, gapBefore: 2, indent: 12 });
+    add(`Opened: ${signer.openedAt ?? 'Not opened'}`, { size: 9.5, gapBefore: 2, indent: 12 });
+    add(`Signed: ${signer.completedAt ?? 'Not signed'}`, { size: 9.5, gapBefore: 2, indent: 12 });
+    add(`IP address: ${signer.ip ?? 'Unknown'}`, { size: 9.5, gapBefore: 2, indent: 12 });
+  });
+
+  add('EVENT HISTORY', { bold: true, size: 9.5, color: MUTED, gapBefore: 22 });
+  for (const event of audit.events) {
+    const detail = event.detail ? ` — ${event.detail}` : '';
+    add(`${event.createdAt}  ${event.type}${detail}`, { size: 8.5, gapBefore: 3 });
+  }
+
+  add(
+    'This audit trail was generated automatically when the document was finalized. It records the signing events captured by DocuSeal Cloud.',
+    { size: 8.5, color: MUTED, gapBefore: 20 },
+  );
+}
+
+export async function buildSignedPdf(input: {
+  documents: FillDocument[];
+  fields: TemplateField[];
+  values: FieldValues;
+  audit: AuditInfo;
+}): Promise<Uint8Array> {
+  const out = await PDFDocument.create();
+  const font = await out.embedFont(StandardFonts.Helvetica);
+  const bold = await out.embedFont(StandardFonts.HelveticaBold);
+
+  const pagesByDoc = new Map<string, PDFPage[]>();
+  for (const doc of input.documents) {
+    const source = await PDFDocument.load(doc.bytes, { updateMetadata: false });
+    const copied = await out.copyPages(source, source.getPageIndices());
+    const pages: PDFPage[] = [];
+    for (const page of copied) {
+      out.addPage(page);
+      pages.push(page);
+    }
+    pagesByDoc.set(doc.id, pages);
+  }
+
+  for (const field of input.fields) {
+    const value = input.values[field.id];
+    if (!value) continue;
+    for (const area of field.areas) {
+      const page = pagesByDoc.get(area.documentId)?.[area.page];
+      if (!page) continue;
+      await drawField(out, page, area, field, value, font);
+    }
+  }
+
+  addAuditPages(out, bold, font, input.audit);
+  return out.save();
+}
