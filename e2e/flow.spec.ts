@@ -86,8 +86,8 @@ test('full flow: owner, template builder, send, sign, download', async ({ page }
   await expect(page.getByRole('heading', { level: 1, name: submissionName, exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Your fields' })).toBeVisible();
 
-  await page.getByLabel(/^Full name/).fill('Ada Lovelace');
-  await page.getByLabel(/^Date/).fill('2026-12-16');
+  await page.getByRole('textbox', { name: 'Full name' }).fill('Ada Lovelace');
+  await page.locator('.sign-panel input[type="date"]').fill('2026-12-16');
   await page.getByRole('checkbox', { name: /I agree to the terms/ }).check();
 
   await page.getByRole('button', { name: 'Add signature' }).click();
