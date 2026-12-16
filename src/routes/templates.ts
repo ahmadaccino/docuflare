@@ -1,8 +1,8 @@
 import { Hono } from 'hono';
-import { PDFDocument } from 'pdf-lib';
 import type { DocumentMeta, TemplateDetail, TemplateSummary, TemplateField, TemplateSubmitter } from '@shared/types';
 import { fail, zodMessage, type AppBindings } from '../http';
-import { newId, nowIso, safeJsonParse, sha256Hex } from '../lib';
+import { newId, nowIso, safeJsonParse } from '../lib';
+import { storePdfDocument } from '../documents';
 import { requireAuth } from '../middleware';
 import { templateInputSchema, type TemplateInput } from '../schemas';
 
@@ -27,16 +27,14 @@ export interface DocumentRow {
   created_at: string;
 }
 
-const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
-
 export const templateRoutes = new Hono<AppBindings>();
 templateRoutes.use('*', requireAuth);
 
-function toDocumentMeta(row: DocumentRow): DocumentMeta {
+export function toDocumentMeta(row: DocumentRow): DocumentMeta {
   return { id: row.id, name: row.name, pageCount: row.page_count, size: row.size };
 }
 
-function toTemplateDetail(row: TemplateRow, docs: DocumentRow[]): TemplateDetail {
+export function toTemplateDetail(row: TemplateRow, docs: DocumentRow[]): TemplateDetail {
   return {
     id: row.id,
     name: row.name,
@@ -157,51 +155,10 @@ templateRoutes.post('/:id/documents', async (c) => {
   }
   const file = form.get('file');
   if (!(file instanceof File)) return fail(c, 400, 'validation_error', 'Attach a PDF file in the "file" field');
-  if (file.size === 0) return fail(c, 400, 'validation_error', 'The uploaded file is empty');
-  if (file.size > MAX_UPLOAD_BYTES) return fail(c, 413, 'file_too_large', 'PDF must be 25 MB or smaller');
 
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const header = new TextDecoder().decode(bytes.slice(0, 5));
-  if (header !== '%PDF-') return fail(c, 400, 'invalid_pdf', 'Only PDF files are supported');
-
-  let pageCount: number;
-  try {
-    const pdf = await PDFDocument.load(bytes, { updateMetadata: false });
-    pageCount = pdf.getPageCount();
-  } catch {
-    return fail(c, 400, 'invalid_pdf', 'Could not read this PDF. Password-protected or encrypted PDFs are not supported.');
-  }
-  if (pageCount < 1) return fail(c, 400, 'invalid_pdf', 'The PDF has no pages');
-
-  const docId = newId();
-  const r2Key = `documents/${docId}.pdf`;
-  const sha256 = await sha256Hex(bytes);
-  const fileName = (form.get('name') instanceof String ? String(form.get('name')) : file.name || 'document.pdf')
-    .replace(/[\\/]/g, '_')
-    .slice(0, 120);
-  const now = nowIso();
-
-  await c.env.DOCS.put(r2Key, bytes, {
-    httpMetadata: { contentType: 'application/pdf' },
-    customMetadata: { templateId, originalName: fileName },
-  });
-  await c.env.DB.prepare(
-    'INSERT INTO documents (id, template_id, name, r2_key, size, page_count, sha256, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-  )
-    .bind(docId, templateId, fileName, r2Key, bytes.byteLength, pageCount, sha256, now)
-    .run();
-
-  const row: DocumentRow = {
-    id: docId,
-    template_id: templateId,
-    name: fileName,
-    r2_key: r2Key,
-    size: bytes.byteLength,
-    page_count: pageCount,
-    sha256,
-    created_at: now,
-  };
-  return c.json({ document: toDocumentMeta(row) }, 201);
+  const stored = await storePdfDocument(c.env, { templateId, file });
+  if (!stored.ok) return fail(c, stored.status, stored.error, stored.message);
+  return c.json({ document: toDocumentMeta(stored.document) }, 201);
 });
 
 templateRoutes.get('/:id/documents/:docId/file', async (c) => {

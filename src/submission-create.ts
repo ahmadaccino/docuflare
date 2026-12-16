@@ -1,0 +1,141 @@
+import type { Env } from './env';
+import type { SignerLink, TemplateField, TemplateSubmitter } from '@shared/types';
+import { trySendSigningEmail } from './email';
+import { newId, nowIso, randomToken, safeJsonParse } from './lib';
+import { insertAudit } from './store';
+import type { DocumentRow, TemplateRow } from './routes/templates';
+
+export type CreateSubmissionResult =
+  | { ok: true; submissionId: string; submissionName: string; links: SignerLink[] }
+  | { ok: false; status: 400 | 404; error: string; message: string };
+
+/**
+ * Creates a submission snapshot from a template, one submitter per template signer role, and
+ * per-signer signing links (attempting email delivery when the optional binding is configured).
+ * Shared by the JSON API and the upstream-compatible send form.
+ */
+export async function createSubmission(
+  env: Env,
+  input: {
+    templateId: string;
+    name?: string;
+    submitters: Array<{ submitterId: string; name: string; email?: string }>;
+    origin: string;
+    ip: string | null;
+    userAgent: string | null;
+  },
+): Promise<CreateSubmissionResult> {
+  const template = await env.DB.prepare('SELECT * FROM templates WHERE id = ?')
+    .bind(input.templateId)
+    .first<TemplateRow>();
+  if (!template) return { ok: false, status: 404, error: 'not_found', message: 'Template not found' };
+
+  const docsResult = await env.DB.prepare('SELECT * FROM documents WHERE template_id = ? ORDER BY created_at ASC')
+    .bind(template.id)
+    .all<DocumentRow>();
+  const docs = docsResult.results ?? [];
+  const fields = safeJsonParse<TemplateField[]>(template.fields_json, []);
+  const roles = safeJsonParse<TemplateSubmitter[]>(template.submitters_json, []);
+  if (docs.length === 0) {
+    return { ok: false, status: 400, error: 'template_incomplete', message: 'Upload at least one PDF before sending this template' };
+  }
+  if (fields.length === 0) {
+    return { ok: false, status: 400, error: 'template_incomplete', message: 'Place at least one field before sending this template' };
+  }
+  if (roles.length === 0) {
+    return { ok: false, status: 400, error: 'template_incomplete', message: 'Add at least one signer before sending this template' };
+  }
+
+  const inputByRole = new Map(input.submitters.map((submitter) => [submitter.submitterId, submitter]));
+  if (inputByRole.size !== roles.length || roles.some((role) => !inputByRole.has(role.id))) {
+    return { ok: false, status: 400, error: 'validation_error', message: 'Provide a name for each signer role in this template' };
+  }
+  const submissionId = newId();
+  const now = nowIso();
+  const submissionName = input.name?.trim() || template.name;
+  const snapshotDocs = docs.map((doc) => ({
+    id: doc.id,
+    name: doc.name,
+    r2_key: doc.r2_key,
+    pageCount: doc.page_count,
+    size: doc.size,
+  }));
+
+  await env.DB.prepare(
+    `INSERT INTO submissions (id, template_id, template_name, name, status, fields_json, submitters_json, documents_json, created_at)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+  )
+    .bind(
+      submissionId,
+      template.id,
+      template.name,
+      submissionName,
+      template.fields_json,
+      template.submitters_json,
+      JSON.stringify(snapshotDocs),
+      now,
+    )
+    .run();
+
+  await insertAudit(env, {
+    submissionId,
+    submitterId: null,
+    type: 'submission.created',
+    detail: `Submission created from template "${template.name}"`,
+    ip: input.ip,
+    userAgent: input.userAgent,
+  });
+
+  const links: SignerLink[] = [];
+  for (const role of roles) {
+    const submitterInput = inputByRole.get(role.id)!;
+    const email = submitterInput.email?.trim() ? submitterInput.email.trim().toLowerCase() : null;
+    const submitterId = newId();
+    const token = randomToken(24);
+    const link = `${input.origin}/sign/${token}`;
+
+    await env.DB.prepare(
+      `INSERT INTO submitters (id, submission_id, template_submitter_id, role_name, name, email, token, status, values_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '{}', ?)`,
+    )
+      .bind(submitterId, submissionId, role.id, role.role, submitterInput.name, email, token, now)
+      .run();
+
+    const emailStatus = email
+      ? await trySendSigningEmail(env, {
+          to: email,
+          signerName: submitterInput.name,
+          submissionName,
+          url: link,
+        })
+      : 'not_configured';
+
+    const detail =
+      emailStatus === 'sent'
+        ? `Signing link emailed to ${email}`
+        : emailStatus === 'failed'
+          ? `Email to ${email ?? 'signer'} failed — share the signing link manually`
+          : 'Signing link created — email not configured, share manually';
+    await insertAudit(env, {
+      submissionId,
+      submitterId,
+      type: emailStatus === 'sent' ? 'link.sent' : 'link.created',
+      detail: `${role.role}: ${detail}`,
+      ip: input.ip,
+      userAgent: input.userAgent,
+    });
+
+    links.push({
+      submitterId,
+      roleName: role.role,
+      name: submitterInput.name,
+      email,
+      token,
+      url: link,
+      emailStatus,
+    });
+  }
+
+  return { ok: true, submissionId, submissionName, links };
+}
+

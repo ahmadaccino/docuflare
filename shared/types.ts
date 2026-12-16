@@ -95,6 +95,7 @@ export interface SubmissionSummary {
 
 export interface SubmissionSubmitter {
   id: string;
+  templateSubmitterId?: string;
   roleName: string;
   name: string;
   email: string | null;

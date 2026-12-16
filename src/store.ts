@@ -74,6 +74,7 @@ export function submissionFields(submission: SubmissionRow): TemplateField[] {
 export function toSubmitter(row: SubmitterRow): SubmissionSubmitter {
   return {
     id: row.id,
+    templateSubmitterId: row.template_submitter_id ?? undefined,
     roleName: row.role_name,
     name: row.name,
     email: row.email,

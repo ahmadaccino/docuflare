@@ -1,10 +1,9 @@
 import { Hono } from 'hono';
 import type { FieldValues, SignPageData } from '@shared/types';
-import { finalizeSubmissionIfComplete } from '../finalize';
 import { clientMeta, fail, zodMessage, type AppBindings } from '../http';
 import { nowIso, safeJsonParse } from '../lib';
 import { signSubmitSchema } from '../schemas';
-import { validateSubmitterValues } from '../sign-validation';
+import { submitSignerValues } from '../signing';
 import {
   documentsMeta,
   insertAudit,
@@ -119,35 +118,21 @@ signRoutes.post('/:token/submit', async (c) => {
   const parsed = signSubmitSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return fail(c, 400, 'validation_error', zodMessage(parsed.error));
 
-  const fields = submissionFields(submission).filter((field) => field.submitterId === submitter.template_submitter_id);
-  if (fields.length === 0) {
-    return fail(c, 400, 'no_fields', 'There are no fields assigned to you on this document.');
-  }
-  const validation = validateSubmitterValues(fields, parsed.data.values);
-  if (!validation.ok) return fail(c, 400, 'validation_error', validation.message);
-
   const { ip, userAgent } = clientMeta(c);
-  const now = nowIso();
-  const fieldCount = Object.keys(validation.values).length;
-  await c.env.DB.prepare(
-    "UPDATE submitters SET status = 'completed', values_json = ?, completed_at = ?, ip = ?, user_agent = ? WHERE id = ? AND status != 'completed'",
-  )
-    .bind(JSON.stringify(validation.values), now, ip, userAgent, submitter.id)
-    .run();
-  await insertAudit(c.env, {
-    submissionId: submission.id,
-    submitterId: submitter.id,
-    type: 'submitter.completed',
-    detail: `${submitter.role_name}: ${submitter.name} signed (${fieldCount} field${fieldCount === 1 ? '' : 's'} completed)`,
+  const result = await submitSignerValues(c.env, {
+    submission,
+    submitter,
+    values: parsed.data.values,
     ip,
     userAgent,
   });
-
-  const finalize = await finalizeSubmissionIfComplete(c.env, submission.id);
+  if (!result.ok) {
+    return fail(c, result.status, result.error, result.message);
+  }
   return c.json({
     ok: true,
-    submissionCompleted: finalize.completed,
-    downloadUrl: finalize.completed ? `/api/sign/${c.req.param('token')}/document/final` : null,
+    submissionCompleted: result.submissionCompleted,
+    downloadUrl: result.downloadUrl,
   });
 });
 
