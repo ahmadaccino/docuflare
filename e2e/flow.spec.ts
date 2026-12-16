@@ -85,6 +85,7 @@ test('full flow: owner, template builder, send, sign, download', async ({ page }
   await page.goto(signingLink);
   await expect(page.getByRole('heading', { level: 1, name: submissionName, exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Your fields' })).toBeVisible();
+  await expect(page.locator('.sign-doc .pdf-canvas').first()).toBeVisible({ timeout: 30_000 });
 
   await page.getByRole('textbox', { name: 'Full name' }).fill('Ada Lovelace');
   await page.locator('.sign-panel input[type="date"]').fill('2026-12-16');
