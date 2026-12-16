@@ -83,6 +83,7 @@ async function makeSourcePdf() {
 }
 
 let cookie = '';
+let csrfCookie = '';
 async function request(path, { method = 'GET', body, auth = true, expectStatus, contentType } = {}) {
   const headers = {};
   if (auth && cookie) headers.Cookie = cookie;
@@ -96,6 +97,7 @@ async function request(path, { method = 'GET', body, auth = true, expectStatus, 
     const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
     for (const entry of setCookies) {
       if (entry.startsWith('ds_session=')) cookie = entry.split(';')[0];
+      if (entry.startsWith('ds_csrf=')) csrfCookie = entry.split(';')[0].split('=')[1];
     }
   }
   if (expectStatus !== undefined) {
@@ -106,6 +108,31 @@ async function request(path, { method = 'GET', body, auth = true, expectStatus, 
     return { res, data: await res.json() };
   }
   return { res, data: new Uint8Array(await res.arrayBuffer()), type };
+}
+
+async function formPost(path, fields, { expectStatus } = {}) {
+  const body = new URLSearchParams({ ...fields, _csrf: csrfCookie });
+  const res = await fetch(`${BASE}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: `${cookie}; ds_csrf=${csrfCookie}` },
+    body,
+    redirect: 'manual',
+  });
+  const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+  for (const entry of setCookies) if (entry.startsWith('ds_csrf=')) csrfCookie = entry.split(';')[0].split('=')[1];
+  if (expectStatus !== undefined) assert(res.status === expectStatus, `${path}: expected ${expectStatus}, got ${res.status}`);
+  return { res, text: await res.text() };
+}
+
+let apiToken = '';
+async function rest(path, { method = 'GET', body, expectStatus } = {}) {
+  const headers = { 'X-Auth-Token': apiToken };
+  let payload = body;
+  if (body !== undefined && !(body instanceof FormData)) { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
+  const res = await fetch(`${BASE}${path}`, { method, headers, body: payload, redirect: 'manual' });
+  if (expectStatus !== undefined) assert(res.status === expectStatus, `REST ${method} ${path}: expected ${expectStatus}, got ${res.status}`);
+  const type = res.headers.get('content-type') ?? '';
+  return { res, data: type.includes('application/json') ? await res.json() : new Uint8Array(await res.arrayBuffer()) };
 }
 
 function isJsonError(result, code) {
@@ -410,6 +437,94 @@ async function main() {
 
   const notFound = await fetch(`${BASE}/api/sign/not-a-real-token`);
   assert(notFound.status === 404, 'invalid signing token returns 404');
+
+  console.log('7. REST API with X-Auth-Token');
+  // obtain CSRF cookie then rotate an API token via the settings form
+  await request('/settings/api', { expectStatus: 200 });
+  const rotate = await formPost('/settings/api/rotate', {});
+  const tokenMatch = rotate.text.match(/id="api_key"[^>]*value="(ds_[^"]+)"/);
+  assert(tokenMatch, 'settings page reveals the new API token once');
+  apiToken = tokenMatch[1];
+  ok('API token generated from settings (shown once)');
+
+  const restTemplates = await rest('/api/templates', { expectStatus: 200 });
+  assert(Array.isArray(restTemplates.data), 'REST GET /api/templates returns an array');
+  assert(restTemplates.data.some((t) => t.id === templateId), 'REST list includes the template');
+  const restTemplate = await rest(`/api/templates/${templateId}`, { expectStatus: 200 });
+  assert(restTemplate.data.id === templateId && Array.isArray(restTemplate.data.fields), 'REST template detail shape');
+  // temporarily swap to a bad token then restore
+  const goodToken = apiToken; apiToken = 'ds_invalid_token';
+  await rest('/api/templates', { expectStatus: 401 });
+  apiToken = goodToken;
+  ok('REST auth enforced');
+
+  // create a template + submission via REST
+  const restCreate = await rest('/api/templates', { method: 'POST', body: { name: 'REST Template', submitters: [{ role: 'First Party' }] }, expectStatus: 201 });
+  const restTemplateId = restCreate.data.id;
+  const restForm = new FormData();
+  restForm.append('file', new Blob([await makeSourcePdf()], { type: 'application/pdf' }), 'rest.pdf');
+  const restUpload = await fetch(`${BASE}/api/templates/${restTemplateId}/documents`, { method: 'POST', headers: { 'X-Auth-Token': apiToken }, body: restForm });
+  assert(restUpload.status === 201, 'REST multipart document upload');
+  const restDoc = (await restUpload.json()).document.id;
+  await rest(`/api/templates/${restTemplateId}`, { method: 'PUT', body: { name: 'REST Template', submitters: restCreate.data.submitters.map((s) => ({ id: s.uuid, role: s.name })), fields: [{ id: 'rt', type: 'text', name: 'Name', required: true, submitterId: restCreate.data.submitters[0].uuid, areas: [{ documentId: restDoc, page: 0, x: 0.1, y: 0.1, w: 0.3, h: 0.05 }] }] }, expectStatus: 200 });
+  const restSub = await rest('/api/submissions', { method: 'POST', body: { template_id: restTemplateId, submitters: [{ role: 'First Party', name: 'Rest Signer', email: 'rest@example.com', values: { Name: 'Prefilled' } }] }, expectStatus: 201 });
+  assert(Array.isArray(restSub.data) && restSub.data[0].slug, 'REST POST /api/submissions returns submitter array');
+  const restSubmitterId = restSub.data[0].id;
+  const restSubmissionId = restSub.data[0].submission_id;
+  const restGetSub = await rest(`/api/submissions/${restSubmissionId}`, { expectStatus: 200 });
+  assert(restGetSub.data.id === restSubmissionId && restGetSub.data.submitters.length === 1, 'REST submission detail');
+  const restGetSubmitter = await rest(`/api/submitters/${restSubmitterId}`, { expectStatus: 200 });
+  assert(restGetSubmitter.data.id === restSubmitterId, 'REST submitter detail');
+  assert(restGetSubmitter.data.values.rt?.text === 'Prefilled', 'REST prefill by field name applied');
+  ok('REST templates/submissions/submitters + prefill work');
+
+  console.log('8. Webhooks with HMAC signature (local receiver)');
+  const received = [];
+  const { createServer } = await import('node:http');
+  const receiver = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      received.push({ headers: req.headers, body: raw });
+      res.writeHead(200); res.end('ok');
+    });
+  });
+  await new Promise((resolve) => receiver.listen(8799, '127.0.0.1', resolve));
+  await formPost('/settings/webhooks', { url: 'http://127.0.0.1:8799/hook', 'events[]': 'form.viewed', }, { expectStatus: 303 });
+  // add a second webhook subscribing to completion events (formPost single events[] only sends one; add via multiple)
+  const whBody = new URLSearchParams({ url: 'http://127.0.0.1:8799/hook2', _csrf: csrfCookie });
+  for (const ev of ['form.viewed', 'form.started', 'form.completed', 'submission.completed']) whBody.append('events[]', ev);
+  await fetch(`${BASE}/settings/webhooks`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: `${cookie}; ds_csrf=${csrfCookie}` }, body: whBody, redirect: 'manual' });
+  // read the webhook secret from settings page
+  const whPageText = await (await fetch(`${BASE}/settings/webhooks`, { headers: { Cookie: cookie } })).text();
+  const secretMatch = whPageText.match(/whsec_[A-Za-z0-9+/=]+/);
+  assert(secretMatch, 'webhook HMAC secret displayed');
+  const webhookSecret = secretMatch[0];
+
+  // trigger events: open + partial + complete the REST submission via /s/:token
+  const slug = restSub.data[0].slug;
+  await fetch(`${BASE}/sign/${slug}`); // form.viewed
+  const partial = new FormData(); partial.append('values[rt]', 'Partial');
+  await fetch(`${BASE}/s/${slug}`, { method: 'POST', body: partial }); // form.started
+  const complete = new FormData(); complete.append('values[rt]', 'Rest Signer'); complete.append('completed', 'true');
+  const compRes = await fetch(`${BASE}/s/${slug}`, { method: 'POST', body: complete });
+  assert(compRes.status === 200, 'signer completes via /s/:token');
+  // wait for deliveries
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline && !received.some((r) => r.body.includes('submission.completed'))) await new Promise((r) => setTimeout(r, 200));
+  receiver.close();
+  const completedEvent = received.find((r) => r.body.includes('submission.completed'));
+  assert(completedEvent, 'submission.completed webhook delivered');
+  const sigHeader = completedEvent.headers['x-docuseal-signature'];
+  assert(sigHeader && sigHeader.includes('.'), 'X-Docuseal-Signature header present');
+  const [ts, sig] = sigHeader.split('.');
+  const { createHmac } = await import('node:crypto');
+  const expected = createHmac('sha256', webhookSecret).update(`${ts}.${completedEvent.body}`).digest('hex');
+  assert(sig === expected, 'webhook HMAC signature verifies against the stored secret');
+  const eventTypes = received.map((r) => { try { return JSON.parse(r.body).event_type; } catch { return null; } });
+  assert(eventTypes.includes('form.viewed'), 'form.viewed delivered');
+  assert(eventTypes.includes('form.completed'), 'form.completed delivered');
+  ok('webhooks delivered with valid HMAC: ' + [...new Set(eventTypes)].join(', '));
 
   console.log('\nAll integration checks passed.');
 }

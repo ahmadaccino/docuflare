@@ -79,13 +79,20 @@ test('full flow: setup/sign-in, template builder, send, sign, signed PDF', async
   );
 
   if (isMobile) {
-    // On the mobile layout tapping a field type enters draw mode; tapping the document preview area adds
-    // the field at the default position.
+    // On the mobile layout the field palette lives in a right-side drawer; open it for each field
+    // type, tap the type (which closes the drawer and starts draw mode), then tap the document.
+    const openFieldsDrawer = async () => {
+      const btn = page.locator('button[title="Fields"]').first();
+      if ((await btn.count()) > 0) await btn.click();
+      else await page.locator('button.btn-circle').last().click();
+      await page.waitForTimeout(400);
+    };
     for (const id of ['signature_type_field_button', 'text_type_field_button', 'date_type_field_button', 'checkbox_type_field_button']) {
+      await openFieldsDrawer();
       await page.locator(`#${id}`).click();
-      await page.waitForTimeout(300);
-      await page.mouse.click(36, 100);
-      await page.waitForTimeout(700);
+      await page.waitForTimeout(400);
+      await page.mouse.click(195, 420);
+      await page.waitForTimeout(800);
     }
   } else {
     const img = await page.evaluate(() => {
