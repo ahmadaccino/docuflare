@@ -27,7 +27,7 @@ class SubmissionFormElement extends HTMLElement {
       signatureText: null,
       language: ds.language || 'en',
       paymentProvider: null,
-      dryRun: false,
+      dryRun: ds.dryRun === 'true',
       withSearch: false,
       viewToken: null,
       expand: null,

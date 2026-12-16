@@ -9,6 +9,8 @@ const areaSchema = z
     y: z.number().min(0).max(1),
     w: z.number().min(0.004).max(1),
     h: z.number().min(0.004).max(1),
+    optionUuid: z.string().max(64).optional(),
+    cellW: z.number().min(0.001).max(1).optional(),
   })
   .refine((a) => a.x + a.w <= 1.001 && a.y + a.h <= 1.001, {
     message: 'Field area must stay within the page bounds',
@@ -21,6 +23,16 @@ export const templateFieldSchema = z.object({
   required: z.boolean(),
   submitterId: z.string().min(1).max(64),
   areas: z.array(areaSchema).min(1).max(50),
+  options: z
+    .array(z.object({ value: z.string().max(500), uuid: z.string().min(1).max(64) }))
+    .max(200)
+    .optional(),
+  preferences: z.record(z.string(), z.unknown()).optional(),
+  defaultValue: z.unknown().optional(),
+  description: z.string().max(4000).optional(),
+  title: z.string().max(400).optional(),
+  readonly: z.boolean().optional(),
+  validation: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const templateSubmitterSchema = z.object({
@@ -39,6 +51,17 @@ export const fieldValueSchema = z
     text: z.string().max(600).optional(),
     checked: z.boolean().optional(),
     imageDataUrl: z.string().max(1_500_000).optional(),
+    selections: z.array(z.string().max(500)).max(100).optional(),
+    attachments: z
+      .array(
+        z.object({
+          id: z.string().min(1).max(64),
+          filename: z.string().max(200).optional().default('attachment'),
+          contentType: z.string().max(100).optional().default('application/octet-stream'),
+        }),
+      )
+      .max(10)
+      .optional(),
   })
   .strict();
 
@@ -75,3 +98,4 @@ export const loginSchema = z.object({
 export type TemplateInput = z.infer<typeof templateInputSchema>;
 export type SignSubmitInput = z.infer<typeof signSubmitSchema>;
 export type SubmissionCreateInput = z.infer<typeof submissionCreateSchema>;
+export type TemplateFieldInput = z.infer<typeof templateFieldSchema>;

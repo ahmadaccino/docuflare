@@ -8,6 +8,7 @@ export interface AppBindings {
   Bindings: Env;
   Variables: {
     user: AuthUser;
+    csrfToken: string;
   };
 }
 

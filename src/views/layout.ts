@@ -75,11 +75,38 @@ export function navbar(user: AuthUser | null, path: string): string {
   return `<nav class="max-w-6xl mb-4 mx-auto px-4 md:px-2 py-3 flex items-center justify-between">
   <div class="flex items-center space-x-4">${brand}</div>
   <div class="space-x-4 flex items-center">
+    <div class="flex items-center justify-center space-x-4 mr-1">
+      <a href="/settings/profile" class="hidden md:inline-flex font-medium text-lg" id="account_settings_button">${esc(t('settings'))}</a>
+    </div>
     <div class="dropdown dropdown-end">
       <label tabindex="0" class="cursor-pointer bg-base-content text-purple-300 rounded-full p-2 w-9 justify-center flex">
         <span class="text-sm align-text-top">${esc(initials(user.name))}</span>
       </label>
-      <ul tabindex="0" class="z-10 dropdown-content p-2 mt-2 shadow menu text-base bg-base-100 rounded-box text-right" style="min-width: 160px;">
+      <ul tabindex="0" class="z-10 dropdown-content p-2 mt-2 shadow menu text-base bg-base-100 rounded-box text-right" style="min-width: 180px;">
+        <li class="md:hidden">
+          <a href="/settings/profile" class="flex items-center">
+            ${svgIcon('adjustments', 'w-5 h-5 flex-shrink-0 stroke-2')}
+            <span class="mr-1 whitespace-nowrap">${esc(t('settings'))}</span>
+          </a>
+        </li>
+        <li class="hidden md:list-item">
+          <a href="/settings/profile" class="flex items-center">
+            ${svgIcon('adjustments', 'w-5 h-5 flex-shrink-0 stroke-2')}
+            <span class="mr-1 whitespace-nowrap">${esc(t('profile'))}</span>
+          </a>
+        </li>
+        <li>
+          <a href="/settings/api" class="flex items-center">
+            ${svgIcon('api', 'w-5 h-5 flex-shrink-0 stroke-2')}
+            <span class="mr-1 whitespace-nowrap">API</span>
+          </a>
+        </li>
+        <li>
+          <a href="/settings/webhooks" class="flex items-center">
+            ${svgIcon('world', 'w-5 h-5 flex-shrink-0 stroke-2')}
+            <span class="mr-1 whitespace-nowrap">Webhooks</span>
+          </a>
+        </li>
         <li>
           <button form="destroy_user_session_form" class="text-left">
             ${svgIcon('logout', 'w-5 h-5 flex-shrink-0 stroke-2 inline')}
@@ -166,16 +193,18 @@ ${options.body}
 /** Upstream static 404 page (app/views/errors/404.html) used for invalid signing links. */
 export function notFoundPage(message = "Sorry, we couldn't find this page."): string {
   return `<!DOCTYPE html>
-<html>
+<html data-theme="docuseal" lang="en">
   <head>
     <title>The page you were looking for doesn't exist (404)</title>
     <meta name="viewport" content="width=device-width,initial-scale=1">
+    ${cssLinks(ASSETS.app.css)}
     <style>
-    .error-page { background-color: #FAF7F4; color: #2E2F30; text-align: center; font-family: arial, sans-serif; margin: 0; }
+    .error-page { background-color: #FAF7F4; color: #2E2F30; text-align: center; font-family: inherit; margin: 0; }
     .error-page h1 { font-weight: 700; font-size: 10em; color: #3BBFF7; margin: 0 0 0.1em; }
     .error-page h2 { font-weight: 600; font-size: 1.75em; color: #291434; margin: 0.5em 0; }
     .error-page a.btn { display: inline-block; width: auto; background-color: #291434; padding: 1em 1.5em; border-radius: 25px; color: #ffffff; text-decoration: none; margin: 1em 0; text-transform: uppercase; }
     .error-page div.dialog { width: 95%; max-width: 33em; margin: 6em auto 0; }
+    .error-page h2 { font-family: inherit; }
     </style>
   </head>
   <body class="error-page">

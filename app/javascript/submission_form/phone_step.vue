@@ -320,6 +320,14 @@ export default {
       })
     },
     async submit () {
+      // Glue patch for the Cloudflare port: phone fields are collected as a plain international
+      // number without SMS verification (no SMS provider is configured on this instance).
+      if (this.field.preferences?.no_verification) {
+        this.$emit('update:model-value', this.fullInternationalPhoneValue)
+
+        return Promise.resolve({})
+      }
+
       if (this.verifiedValue && this.verifiedValue === this.modelValue) {
         return Promise.resolve({})
       }

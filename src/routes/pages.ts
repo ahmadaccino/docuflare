@@ -1,5 +1,12 @@
 import { Hono, type Context } from 'hono';
-import type { FieldValue, FieldValues, TemplateDetail, TemplateField, TemplateSubmitter } from '@shared/types';
+import type {
+  FieldValue,
+  FieldValues,
+  TemplateDetail,
+  TemplateField,
+  TemplatePreferences,
+  TemplateSubmitter,
+} from '@shared/types';
 import {
   createSession,
   destroySession,
@@ -15,39 +22,77 @@ import {
 } from '../compat';
 import { storePdfDocument } from '../documents';
 import { clientMeta, type AppBindings } from '../http';
-import { base64Encode, newId, nowIso, safeJsonParse } from '../lib';
-import { signerFieldsFor, submitSignerValues } from '../signing';
+import { base64Encode, newId, nowIso, randomToken, safeJsonParse } from '../lib';
+import { signerFieldsFor, isSubmitterAllowedToSign, submitSignerValues } from '../signing';
 import { createSubmission } from '../submission-create';
+import { trySendSigningEmail } from '../email';
+import { deleteSubmissionCascade, deleteTemplateCascade } from '../maintenance';
+import { createApiToken, getApiTokenRow, maskApiToken } from '../api-tokens';
+import {
+  checkLoginRateLimit,
+  clearLoginFailures,
+  clientIpFromHeaders,
+  recordLoginFailure,
+} from '../rate-limit';
+import {
+  DEFAULT_WEBHOOK_EVENTS,
+  WEBHOOK_EVENTS,
+  dispatchWebhooks,
+  generateHmacSecret,
+  serializeSubmitterForWebhook,
+  webhookEvents,
+  type WaitUntil,
+  type WebhookUrlRow,
+} from '../webhooks';
 import {
   documentsMeta,
   insertAudit,
+  loadSubmissionAttachments,
   loadSubmissionBundle,
   snapshotDocuments,
   submissionFields,
   toSubmissionDetail,
+  type SignerAttachmentRow,
   type SubmissionRow,
   type SubmitterRow,
 } from '../store';
-import { toTemplateDetail, type DocumentRow, type TemplateRow } from './templates';
+import { toTemplateDetail, templatePreferences, type DocumentRow, type TemplateRow } from './templates';
 import { ASSETS } from '../generated-assets';
 import { formPage, notFoundPage, plainPage, standardPage, type FlashMessage } from '../views/layout';
 import {
+  awaitingBody,
   builderShellBody,
   completedBody,
   loginBody,
   sendSubmissionBody,
   setupBody,
+  settingsApiBody,
+  settingsProfileBody,
+  settingsUsersBody,
+  settingsWebhooksBody,
   signerBody,
   submissionDetailBody,
   submissionsListBody,
+  templatePreferencesBody,
+  templatePreviewBody,
   templatesDashboardBody,
   type SubmissionCardSubmitter,
   type SubmissionCardView,
+  type WebhookView,
 } from '../views/pages';
 
 export const pageRoutes = new Hono<AppBindings>();
 
 const AUTH_PAGE_TITLE = 'DocuSeal | Open Source Document Signing';
+
+function waitUntilOf(c: Context<AppBindings>): WaitUntil | undefined {
+  try {
+    const ctx = c.executionCtx;
+    return (promise: Promise<unknown>) => ctx.waitUntil(promise);
+  } catch {
+    return undefined;
+  }
+}
 
 async function countUsers(env: AppBindings['Bindings']): Promise<number> {
   const row = await env.DB.prepare('SELECT COUNT(*) AS count FROM users').first<{ count: number }>();
@@ -79,6 +124,11 @@ async function readUrlEncoded(c: { req: { text: () => Promise<string> } }): Prom
   return new URLSearchParams(await c.req.text());
 }
 
+function redirectNotice(path: string, notice: string): Response {
+  const sep = path.includes('?') ? '&' : '?';
+  return new Response(null, { status: 303, headers: { Location: `${path}${sep}notice=${encodeURIComponent(notice)}` } });
+}
+
 /* ------------------------------------------------------------------ */
 /* Auth & dashboard                                                    */
 /* ------------------------------------------------------------------ */
@@ -87,21 +137,36 @@ async function renderTemplatesDashboard(
   c: Context<AppBindings>,
   user: NonNullable<Awaited<ReturnType<typeof getSessionUser>>>,
   flash?: FlashMessage | null,
+  archived = false,
 ): Promise<Response> {
-  const result = await c.env.DB.prepare('SELECT * FROM templates ORDER BY created_at DESC').all<TemplateRow>();
+  const q = (c.req.query('q') ?? '').trim().slice(0, 100);
+  const comparator = archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL';
+  const result = q
+    ? await c.env.DB.prepare(`SELECT * FROM templates WHERE ${comparator} AND name LIKE ? ORDER BY created_at DESC`)
+        .bind(`%${q}%`)
+        .all<TemplateRow>()
+    : await c.env.DB.prepare(`SELECT * FROM templates WHERE ${comparator} ORDER BY created_at DESC`).all<TemplateRow>();
   const templates = (result.results ?? []).map((row) => ({
     id: row.id,
     name: row.name,
     createdAt: row.created_at,
     authorName: user.name,
+    archivedAt: row.archived_at ?? null,
   }));
+  let hasArchived = false;
+  if (!archived) {
+    const archivedRow = await c.env.DB.prepare('SELECT COUNT(*) AS count FROM templates WHERE archived_at IS NOT NULL').first<{
+      count: number;
+    }>();
+    hasArchived = (archivedRow?.count ?? 0) > 0;
+  }
   return c.html(
     standardPage({
       title: 'DocuSeal',
       user,
-      path: '/templates',
-      body: templatesDashboardBody({ templates }),
-      flash: flash ?? null,
+      path: archived ? '/templates/archived' : '/templates',
+      body: templatesDashboardBody({ templates, q, archived, hasArchived }),
+      flash: flash ?? queryFlash(c),
     }),
   );
 }
@@ -116,6 +181,12 @@ pageRoutes.get('/templates', async (c) => {
   const user = await getSessionUser(c);
   if (!user) return c.redirect('/login', 302);
   return renderTemplatesDashboard(c, user, queryFlash(c));
+});
+
+pageRoutes.get('/templates/archived', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  return renderTemplatesDashboard(c, user, queryFlash(c), true);
 });
 
 pageRoutes.get('/templates/new', async (c) => {
@@ -143,21 +214,34 @@ pageRoutes.post('/login', async (c) => {
   const form = await readUrlEncoded(c);
   const email = (form.get('email') ?? '').trim().toLowerCase();
   const password = form.get('password') ?? '';
-  const user = await c.env.DB.prepare('SELECT id, email, name, password_hash FROM users WHERE email = ?')
-    .bind(email)
-    .first<{ id: string; email: string; name: string; password_hash: string }>();
-  if (!user || !(await verifyPassword(password, user.password_hash))) {
-    return c.html(
+  const ip = clientIpFromHeaders(c.req.raw.headers);
+
+  const renderLogin = (message: string, status: 200 | 429) =>
+    c.html(
       standardPage({
         title: AUTH_PAGE_TITLE,
         user: null,
         path: '/login',
-        body: loginBody(),
-        flash: { type: 'alert', message: 'Invalid Email or password.' },
+        body: loginBody(email),
+        flash: { type: 'alert', message },
       }),
-      422,
+      status,
     );
+
+  const limit = await checkLoginRateLimit(c.env.DB, { ip, email });
+  if (limit.limited) {
+    c.header('Retry-After', String(limit.retryAfterSeconds));
+    return renderLogin(`${'Too many attempts. Try again later.'} (${limit.retryAfterSeconds}s)`, 429);
   }
+
+  const user = await c.env.DB.prepare('SELECT id, email, name, password_hash FROM users WHERE email = ?')
+    .bind(email)
+    .first<{ id: string; email: string; name: string; password_hash: string }>();
+  if (!user || !(await verifyPassword(password, user.password_hash))) {
+    await recordLoginFailure(c.env.DB, { ip, email });
+    return renderLogin('Invalid Email or password.', 200);
+  }
+  await clearLoginFailures(c.env.DB, { ip, email });
   await createSession(c, user.id);
   return c.redirect('/', 303);
 });
@@ -211,7 +295,7 @@ pageRoutes.post('/logout', async (c) => {
 });
 
 /* ------------------------------------------------------------------ */
-/* Template upload, builder and builder-compatible endpoints           */
+/* Template upload, builder, management                                */
 /* ------------------------------------------------------------------ */
 
 pageRoutes.post('/templates_upload', async (c) => {
@@ -242,9 +326,9 @@ pageRoutes.post('/templates_upload', async (c) => {
   const now = nowIso();
   const submitters: TemplateSubmitter[] = [{ id: newId(), role: 'First Party' }];
   await c.env.DB.prepare(
-    'INSERT INTO templates (id, name, submitters_json, fields_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    'INSERT INTO templates (id, name, submitters_json, fields_json, preferences_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
   )
-    .bind(templateId, baseName, JSON.stringify(submitters), '[]', now, now)
+    .bind(templateId, baseName, JSON.stringify(submitters), '[]', '{}', now, now)
     .run();
 
   for (const file of files) {
@@ -310,9 +394,16 @@ pageRoutes.on('PUT', '/templates/:id', async (c) => {
     }))
     .filter((field) => field.areas.length > 0);
 
+  const updatedAt = nowIso();
   await c.env.DB.prepare('UPDATE templates SET name = ?, submitters_json = ?, fields_json = ?, updated_at = ? WHERE id = ?')
-    .bind(converted.name, JSON.stringify(converted.submitters), JSON.stringify(converted.fields), nowIso(), loaded.row.id)
+    .bind(converted.name, JSON.stringify(converted.submitters), JSON.stringify(converted.fields), updatedAt, loaded.row.id)
     .run();
+  dispatchWebhooks(
+    c.env,
+    'template.updated',
+    { id: loaded.row.id, name: converted.name, updated_at: updatedAt },
+    waitUntilOf(c),
+  );
   return c.json({ ok: true });
 });
 
@@ -336,22 +427,205 @@ pageRoutes.post('/templates/:id/documents', async (c) => {
   if (files.length === 0) return c.json({ error: 'file_is_missing', message: 'No files uploaded' }, 422);
 
   const documents: Array<Record<string, unknown>> = [];
+  const schema: Array<{ attachment_uuid: string; name: string }> = [];
   for (const file of files) {
     const stored = await storePdfDocument(c.env, { templateId, file });
     if (!stored.ok) return c.json({ error: stored.error, message: stored.message }, stored.status === 413 ? 413 : 422);
     const doc = stored.document;
+    schema.push({ attachment_uuid: doc.id, name: file.name || doc.name });
     documents.push({
       id: doc.id,
       uuid: doc.id,
       signed_key: doc.id,
       metadata: { pdf: { number_of_pages: doc.page_count } },
       pdf_url: `/api/templates/${templateId}/documents/${doc.id}/file`,
-      preview_images: [],
+      preview_images: Array.from({ length: doc.page_count }, (_, index) => ({
+        id: `${doc.id}-${index}`,
+        url: '',
+        metadata: { width: 1400, height: 1812 },
+        filename: String(index),
+      })),
     });
   }
-  return c.json({
-    schema: documents.map((doc) => ({ attachment_uuid: doc.uuid, name: files[0]!.name || 'document.pdf' })),
-    documents,
+  return c.json({ schema, fields: undefined, submitters: undefined, documents });
+});
+
+pageRoutes.post('/templates/:id/clone', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const loaded = await loadTemplateRows(c.env, c.req.param('id'));
+  if (!loaded) return c.html(notFoundPage(), 404);
+  const newTemplateId = newId();
+  const now = nowIso();
+  const name = `Copy of ${loaded.row.name}`.slice(0, 120);
+  await c.env.DB.prepare(
+    'INSERT INTO templates (id, name, submitters_json, fields_json, preferences_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  )
+    .bind(newTemplateId, name, loaded.row.submitters_json, loaded.row.fields_json, loaded.row.preferences_json ?? '{}', now, now)
+    .run();
+  for (const doc of loaded.docs) {
+    const newDocId = newId();
+    const newKey = `documents/${newDocId}.pdf`;
+    const object = await c.env.DOCS.get(doc.r2_key);
+    if (object) {
+      await c.env.DOCS.put(newKey, object.body, { httpMetadata: { contentType: 'application/pdf' } });
+    }
+    await c.env.DB.prepare(
+      'INSERT INTO documents (id, template_id, name, r2_key, size, page_count, sha256, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+      .bind(newDocId, newTemplateId, doc.name, newKey, doc.size, doc.page_count, doc.sha256, nowIso())
+      .run();
+  }
+  dispatchWebhooks(
+    c.env,
+    'template.created',
+    { id: newTemplateId, name, cloned_from: loaded.row.id },
+    waitUntilOf(c),
+  );
+  return redirectNotice(`/templates/${newTemplateId}/edit`, 'Template has been cloned.');
+});
+
+pageRoutes.post('/templates/:id/archive', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const row = await c.env.DB.prepare('SELECT id, name FROM templates WHERE id = ?').bind(c.req.param('id')).first();
+  if (!row) return c.html(notFoundPage(), 404);
+  await c.env.DB.prepare('UPDATE templates SET archived_at = ?, updated_at = ? WHERE id = ?')
+    .bind(nowIso(), nowIso(), c.req.param('id'))
+    .run();
+  dispatchWebhooks(c.env, 'template.archived', { id: c.req.param('id') }, waitUntilOf(c));
+  return redirectNotice('/', 'Template has been archived.');
+});
+
+pageRoutes.post('/templates/:id/restore', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const row = await c.env.DB.prepare('SELECT id FROM templates WHERE id = ?').bind(c.req.param('id')).first();
+  if (!row) return c.html(notFoundPage(), 404);
+  await c.env.DB.prepare('UPDATE templates SET archived_at = NULL, updated_at = ? WHERE id = ?')
+    .bind(nowIso(), c.req.param('id'))
+    .run();
+  return redirectNotice('/templates/archived', 'Template has been unarchived.');
+});
+
+pageRoutes.post('/templates/:id/delete', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const row = await c.env.DB.prepare('SELECT id, archived_at FROM templates WHERE id = ?')
+    .bind(c.req.param('id'))
+    .first<{ id: string; archived_at: string | null }>();
+  if (!row) return c.html(notFoundPage(), 404);
+  if (!row.archived_at) {
+    return new Response(null, { status: 303, headers: { Location: `/?error=${encodeURIComponent('Archive the template before deleting it.')}` } });
+  }
+  await deleteTemplateCascade(c.env, row.id);
+  return redirectNotice('/templates/archived', 'Template has been removed.');
+});
+
+pageRoutes.get('/templates/:id/preferences', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const loaded = await loadTemplateRows(c.env, c.req.param('id'));
+  if (!loaded) return c.html(notFoundPage(), 404);
+  return c.html(
+    standardPage({
+      title: `${loaded.row.name} - ${'Preferences'} - DocuSeal`,
+      user,
+      path: '/templates',
+      body: templatePreferencesBody({
+        template: loaded.detail,
+        prefs: loaded.detail.preferences ?? {},
+        origin: new URL(c.req.url).origin,
+      }),
+      flash: queryFlash(c),
+    }),
+  );
+});
+
+pageRoutes.post('/templates/:id/preferences', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const loaded = await loadTemplateRows(c.env, c.req.param('id'));
+  if (!loaded) return c.html(notFoundPage(), 404);
+  const form = await readUrlEncoded(c);
+  const signingOrder = form.get('signing_order') === 'preserved' ? 'preserved' : 'any';
+  const expireDaysRaw = (form.get('expire_days') ?? '').trim();
+  const expireDays = /^\d+$/.test(expireDaysRaw) ? Math.min(365, Number(expireDaysRaw)) : null;
+  const preferences: TemplatePreferences = {
+    signingOrder,
+    subject: (form.get('subject') ?? '').trim().slice(0, 200) || undefined,
+    message: (form.get('message') ?? '').trim().slice(0, 4000) || undefined,
+    completedMessage: (form.get('completed_message') ?? '').trim().slice(0, 2000) || undefined,
+    expireDays,
+  };
+  await c.env.DB.prepare('UPDATE templates SET preferences_json = ?, updated_at = ? WHERE id = ?')
+    .bind(JSON.stringify(preferences), nowIso(), loaded.row.id)
+    .run();
+  return redirectNotice(`/templates/${loaded.row.id}/preferences`, 'Changes have been saved.');
+});
+
+pageRoutes.get('/templates/:id/form', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const loaded = await loadTemplateRows(c.env, c.req.param('id'));
+  if (!loaded) return c.html(notFoundPage(), 404);
+  const submitters = loaded.detail.submitters.map((submitter) => ({ uuid: submitter.id, name: submitter.role }));
+  const requested = c.req.query('uuid');
+  const selected = submitters.find((submitter) => submitter.uuid === requested) ?? submitters[0];
+  if (!selected) return c.html(notFoundPage(), 404);
+  const fields = loaded.detail.fields.filter((field) => field.submitterId === selected.uuid);
+  const values: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (field.defaultValue === undefined) continue;
+    if (field.type === 'checkbox') values[field.id] = field.defaultValue === true;
+    else if (field.type === 'multiple' && Array.isArray(field.defaultValue)) values[field.id] = field.defaultValue;
+    else if (typeof field.defaultValue === 'string') values[field.id] = field.defaultValue;
+  }
+  const html = signerBody({
+    token: 'preview',
+    submissionName: loaded.row.name,
+    submitterUuid: selected.uuid,
+    submitterName: 'Preview',
+    submitterEmail: null,
+    fields: toUpstreamFields(fields),
+    values,
+    attachments: [],
+    schema: loaded.docs.map((doc) => ({ attachment_uuid: doc.id, name: doc.name })),
+    documents: loaded.docs.map((doc) => ({
+      id: doc.id,
+      name: doc.name,
+      pageCount: doc.page_count,
+      size: doc.size,
+    })),
+    documentUrlBase: `/templates/${loaded.row.id}/preview/documents`,
+    completedRedirectUrl: `/templates/${loaded.row.id}/edit`,
+    dryRun: true,
+  });
+  return c.html(
+    formPage({
+      title: `${loaded.row.name} - DocuSeal`,
+      body: templatePreviewBody({
+        templateId: loaded.row.id,
+        templateName: loaded.row.name,
+        submitters,
+        selectedUuid: selected.uuid,
+        signerHtml: html,
+      }),
+    }),
+  );
+});
+
+pageRoutes.get('/templates/:id/preview/documents/:docId', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.text('Not found', 404);
+  const doc = await c.env.DB.prepare('SELECT * FROM documents WHERE id = ? AND template_id = ?')
+    .bind(c.req.param('docId'), c.req.param('id'))
+    .first<DocumentRow>();
+  if (!doc) return c.text('Not found', 404);
+  const object = await c.env.DOCS.get(doc.r2_key);
+  if (!object) return c.text('Not found', 404);
+  return new Response(object.body, {
+    headers: { 'Content-Type': 'application/pdf', 'Cache-Control': 'private, no-store' },
   });
 });
 
@@ -369,7 +643,7 @@ pageRoutes.get('/templates/:id/submissions/new', async (c) => {
       title: AUTH_PAGE_TITLE,
       user,
       path: '/submissions',
-      body: sendSubmissionBody({ template: loaded.detail }),
+      body: sendSubmissionBody({ template: loaded.detail, preferences: loaded.detail.preferences }),
     }),
   );
 });
@@ -381,43 +655,90 @@ pageRoutes.post('/templates/:id/submissions', async (c) => {
   if (!loaded) return c.html(notFoundPage(), 404);
 
   const form = await readUrlEncoded(c);
-  const submitters = loaded.detail.submitters.map((role, index) => ({
-    submitterId: role.id,
-    name: (form.get(`signers[${index}][name]`) ?? '').trim(),
-    email: (form.get(`signers[${index}][email]`) ?? '').trim(),
-  }));
-  if (submitters.some((submitter) => submitter.name.length === 0)) {
+  const roles = loaded.detail.submitters;
+  const groups = new Map<number, Array<{ submitterId: string; name: string; email: string }>>();
+  const ensureGroup = (index: number) => {
+    let group = groups.get(index);
+    if (!group) {
+      group = roles.map((role) => ({ submitterId: role.id, name: '', email: '' }));
+      groups.set(index, group);
+    }
+    return group;
+  };
+  ensureGroup(0);
+  for (const [key, value] of form.entries()) {
+    const base = /^signers\[(\d+)\]\[(name|email)\]$/.exec(key);
+    if (base) {
+      const idx = Number(base[1]);
+      const group = ensureGroup(0);
+      if (group[idx]) {
+        if (base[2] === 'name') group[idx]!.name = value.trim();
+        else group[idx]!.email = value.trim();
+      }
+      continue;
+    }
+    const extra = /^extra\[(\d+)\]signers\[(\d+)\]\[(name|email)\]$/.exec(key);
+    if (extra) {
+      const group = ensureGroup(Number(extra[1]));
+      const idx = Number(extra[2]);
+      if (group[idx]) {
+        if (extra[3] === 'name') group[idx]!.name = value.trim();
+        else group[idx]!.email = value.trim();
+      }
+    }
+  }
+  const orderedGroups = [...groups.entries()].sort((a, b) => a[0] - b[0]).map((entry) => entry[1]);
+  const subject = (form.get('subject') ?? '').trim().slice(0, 200);
+  const message = (form.get('message') ?? '').trim().slice(0, 4000);
+  const signingOrder = form.get('signing_order') === 'preserved' ? 'preserved' : 'any';
+
+  if (orderedGroups.some((group) => group.some((submitter) => submitter.name.length === 0))) {
     return c.html(
       standardPage({
         title: AUTH_PAGE_TITLE,
         user,
         path: '/submissions',
-        body: sendSubmissionBody({ template: loaded.detail }),
+        body: sendSubmissionBody({
+          template: loaded.detail,
+          preferences: loaded.detail.preferences,
+          values: { message, subject, signingOrder },
+        }),
         flash: { type: 'alert', message: 'Enter a name for every signer.' },
       }),
       422,
     );
   }
 
-  const created = await createSubmission(c.env, {
-    templateId: loaded.row.id,
-    submitters,
-    origin: new URL(c.req.url).origin,
-    ...clientMeta(c),
-  });
-  if (!created.ok) {
-    return c.html(
-      standardPage({
-        title: AUTH_PAGE_TITLE,
-        user,
-        path: '/submissions',
-        body: sendSubmissionBody({ template: loaded.detail }),
-        flash: { type: 'alert', message: created.message },
-      }),
-      422,
-    );
+  const createdIds: string[] = [];
+  for (const group of orderedGroups) {
+    const created = await createSubmission(c.env, {
+      templateId: loaded.row.id,
+      submitters: group,
+      origin: new URL(c.req.url).origin,
+      preferences: { signingOrder, subject: subject || undefined, message: message || undefined },
+      ...clientMeta(c),
+      waitUntil: waitUntilOf(c),
+    });
+    if (!created.ok) {
+      return c.html(
+        standardPage({
+          title: AUTH_PAGE_TITLE,
+          user,
+          path: '/submissions',
+          body: sendSubmissionBody({
+            template: loaded.detail,
+            preferences: loaded.detail.preferences,
+            values: { message, subject, signingOrder },
+          }),
+          flash: { type: 'alert', message: created.message },
+        }),
+        422,
+      );
+    }
+    createdIds.push(created.submissionId);
   }
-  return c.redirect(`/submissions/${created.submissionId}`, 303);
+  if (createdIds.length === 1) return c.redirect(`/submissions/${createdIds[0]}`, 303);
+  return redirectNotice('/submissions', `${createdIds.length} submissions have been created.`);
 });
 
 pageRoutes.get('/submissions/new', async (c) => {
@@ -428,14 +749,34 @@ pageRoutes.get('/submissions/new', async (c) => {
   return c.redirect('/submissions', 302);
 });
 
-pageRoutes.get('/submissions', async (c) => {
-  const user = await getSessionUser(c);
-  if (!user) return c.redirect('/login', 302);
+async function renderSubmissionsList(c: Context<AppBindings>, user: NonNullable<Awaited<ReturnType<typeof getSessionUser>>>) {
   const statusFilter = c.req.query('status') === 'pending' || c.req.query('status') === 'completed' ? c.req.query('status')! : '';
+  const archived = c.req.query('archived') === '1';
+  const q = (c.req.query('q') ?? '').trim().slice(0, 100);
+  const archivedClause = archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL';
 
-  const rowsResult = statusFilter
-    ? await c.env.DB.prepare('SELECT * FROM submissions WHERE status = ? ORDER BY created_at DESC').bind(statusFilter).all<SubmissionRow>()
-    : await c.env.DB.prepare('SELECT * FROM submissions ORDER BY created_at DESC').all<SubmissionRow>();
+  const countRows = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS total,
+            SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+            SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed
+       FROM submissions WHERE ${archivedClause}`,
+  ).first<{ total: number; pending: number | null; completed: number | null }>();
+
+  const clauses: string[] = [archivedClause];
+  const params: unknown[] = [];
+  if (statusFilter) {
+    clauses.push('status = ?');
+    params.push(statusFilter);
+  }
+  if (q) {
+    clauses.push('(name LIKE ? OR template_name LIKE ? OR id IN (SELECT submission_id FROM submitters WHERE name LIKE ? OR email LIKE ?))');
+    params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+  }
+  const rowsResult = await c.env.DB.prepare(
+    `SELECT * FROM submissions WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC`,
+  )
+    .bind(...params)
+    .all<SubmissionRow>();
   const rows = rowsResult.results ?? [];
 
   const submittersBySubmission = new Map<string, SubmissionCardSubmitter[]>();
@@ -471,6 +812,7 @@ pageRoutes.get('/submissions', async (c) => {
     createdAt: row.created_at,
     submitters: submittersBySubmission.get(row.id) ?? [],
     ownerName: user.name,
+    archivedAt: row.archived_at ?? null,
   }));
 
   return c.html(
@@ -482,10 +824,29 @@ pageRoutes.get('/submissions', async (c) => {
         submissions: cards,
         statusFilter,
         origin: new URL(c.req.url).origin,
+        q,
+        archived,
+        counts: {
+          all: countRows?.total ?? 0,
+          pending: countRows?.pending ?? 0,
+          completed: countRows?.completed ?? 0,
+        },
       }),
       flash: queryFlash(c),
     }),
   );
+}
+
+pageRoutes.get('/submissions', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  return renderSubmissionsList(c, user);
+});
+
+pageRoutes.get('/submissions/archived', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  return c.redirect('/submissions?archived=1', 302);
 });
 
 pageRoutes.get('/submissions/:id', async (c) => {
@@ -500,8 +861,81 @@ pageRoutes.get('/submissions/:id', async (c) => {
       user,
       path: '/submissions',
       body: submissionDetailBody({ detail, origin: new URL(c.req.url).origin }),
+      flash: queryFlash(c),
     }),
   );
+});
+
+pageRoutes.post('/submissions/:id/archive', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const row = await c.env.DB.prepare('SELECT id FROM submissions WHERE id = ?').bind(c.req.param('id')).first();
+  if (!row) return c.html(notFoundPage(), 404);
+  await c.env.DB.prepare('UPDATE submissions SET archived_at = ? WHERE id = ?')
+    .bind(nowIso(), c.req.param('id'))
+    .run();
+  dispatchWebhooks(c.env, 'submission.archived', { id: c.req.param('id') }, waitUntilOf(c));
+  return redirectNotice('/submissions', 'Submission has been archived.');
+});
+
+pageRoutes.post('/submissions/:id/restore', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const row = await c.env.DB.prepare('SELECT id FROM submissions WHERE id = ?').bind(c.req.param('id')).first();
+  if (!row) return c.html(notFoundPage(), 404);
+  await c.env.DB.prepare('UPDATE submissions SET archived_at = NULL WHERE id = ?').bind(c.req.param('id')).run();
+  return redirectNotice('/submissions?archived=1', 'Submission has been unarchived.');
+});
+
+pageRoutes.post('/submissions/:id/delete', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const row = await c.env.DB.prepare('SELECT id FROM submissions WHERE id = ?').bind(c.req.param('id')).first();
+  if (!row) return c.html(notFoundPage(), 404);
+  await deleteSubmissionCascade(c.env, c.req.param('id'));
+  return redirectNotice('/submissions?archived=1', 'Submission has been removed.');
+});
+
+pageRoutes.post('/submissions/:id/submitters/:sid/resend', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const { id, sid } = c.req.param();
+  const bundle = await loadSubmissionBundle(c.env, id);
+  if (!bundle) return c.html(notFoundPage(), 404);
+  const submitter = bundle.submitters.find((item) => item.id === sid);
+  if (!submitter) return c.html(notFoundPage(), 404);
+  if (!submitter.email) {
+    return new Response(null, {
+      status: 303,
+      headers: { Location: `/submissions/${id}?error=${encodeURIComponent('This signer has no email address — copy the signing link instead.')}` },
+    });
+  }
+  const origin = new URL(c.req.url).origin;
+  const emailStatus = await trySendSigningEmail(c.env, {
+    to: submitter.email,
+    signerName: submitter.name,
+    submissionName: bundle.submission.name,
+    url: `${origin}/sign/${submitter.token}`,
+  });
+  await insertAudit(c.env, {
+    submissionId: id,
+    submitterId: submitter.id,
+    type: emailStatus === 'sent' ? 'link.sent' : 'link.created',
+    detail:
+      emailStatus === 'sent'
+        ? `${submitter.role_name}: Signing link re-sent to ${submitter.email}`
+        : `${submitter.role_name}: Email is not configured — share the signing link manually`,
+    ...clientMeta(c),
+  });
+  return new Response(null, {
+    status: 303,
+    headers: {
+      Location:
+        emailStatus === 'sent'
+          ? `/submissions/${id}?notice=${encodeURIComponent('Email has been sent.')}`
+          : `/submissions/${id}?error=${encodeURIComponent('Email is not configured — copy the signing link instead.')}`,
+    },
+  });
 });
 
 /* ------------------------------------------------------------------ */
@@ -542,6 +976,20 @@ async function markSignerOpened(
     ip,
     userAgent,
   });
+  dispatchWebhooks(
+    c.env,
+    'form.viewed',
+    serializeSubmitterForWebhook({
+      id: submitter.id,
+      submissionId: submission.id,
+      roleName: submitter.role_name,
+      name: submitter.name,
+      email: submitter.email,
+      token: submitter.token,
+      status: 'opened',
+    }),
+    waitUntilOf(c),
+  );
   return { ...submitter, status: 'opened', opened_at: now };
 }
 
@@ -579,11 +1027,27 @@ pageRoutes.get('/sign/:token', async (c) => {
 
   submitter = await markSignerOpened(c, submission, submitter);
 
+  if (!(await isSubmitterAllowedToSign(c.env, submission, submitter))) {
+    return c.html(formPage({ title: submission.name, body: awaitingBody({ submissionName: submission.name }) }));
+  }
+
   const ownFields = signerFieldsFor(submission, submitter);
   const docs = snapshotDocuments(submission);
   const storedValues = safeJsonParse<FieldValues>(submitter.values_json, {});
-  const vueValues: Record<string, string | boolean> = {};
-  const attachments: Array<{ uuid: string; url: string; filename: string; content_type: string; created_at: string }> = [];
+
+  const attachmentRows = await loadSubmissionAttachments(c.env, submission.id);
+  const ownAttachmentRows = attachmentRows.filter((row) => row.submitter_id === submitter.id);
+  const attachments: Array<{ uuid: string; url: string; filename: string; content_type: string; created_at: string }> =
+    ownAttachmentRows.map((row) => ({
+      uuid: row.id,
+      url: `/s/${token}/attachments/${row.id}`,
+      filename: row.filename,
+      content_type: row.content_type,
+      created_at: row.created_at,
+    }));
+  const attachmentIndex = new Map(ownAttachmentRows.map((row) => [row.id, row]));
+
+  const vueValues: Record<string, unknown> = {};
   for (const field of ownFields) {
     const value = storedValues[field.id];
     if (!value) continue;
@@ -599,6 +1063,14 @@ pageRoutes.get('/sign/:token', async (c) => {
       });
     } else if (field.type === 'checkbox') {
       vueValues[field.id] = value.checked === true;
+    } else if (field.type === 'multiple') {
+      vueValues[field.id] = value.selections ?? [];
+    } else if (field.type === 'image' || field.type === 'stamp') {
+      const attachment = value.attachments?.[0];
+      if (attachment && attachmentIndex.has(attachment.id)) vueValues[field.id] = attachment.id;
+    } else if (field.type === 'file') {
+      const ids = (value.attachments ?? []).map((item) => item.id).filter((id) => attachmentIndex.has(id));
+      if (ids.length > 0) vueValues[field.id] = ids;
     } else if (value.text !== undefined) {
       vueValues[field.id] = value.text;
     }
@@ -657,6 +1129,25 @@ function normalizeDateValue(raw: string): string {
   return trimmed;
 }
 
+async function resolveAttachmentRefs(
+  env: AppBindings['Bindings'],
+  submissionId: string,
+  submitterId: string,
+  ids: string[],
+): Promise<Array<{ id: string; filename: string; contentType: string }>> {
+  const refs: Array<{ id: string; filename: string; contentType: string }> = [];
+  for (const id of ids) {
+    if (!id) continue;
+    const row = await env.DB.prepare(
+      'SELECT id, filename, content_type FROM signer_attachments WHERE id = ? AND submission_id = ? AND submitter_id = ?',
+    )
+      .bind(id, submissionId, submitterId)
+      .first<{ id: string; filename: string; content_type: string }>();
+    if (row) refs.push({ id: row.id, filename: row.filename, contentType: row.content_type });
+  }
+  return refs;
+}
+
 pageRoutes.post('/s/:token', async (c) => {
   const token = c.req.param('token');
   const loaded = await loadSignerByToken(c.env, token);
@@ -671,19 +1162,27 @@ pageRoutes.post('/s/:token', async (c) => {
     return c.json({ error: 'Invalid submission' }, 422);
   }
 
-  const rawValues = new Map<string, string>();
+  const rawValues = new Map<string, string[]>();
   for (const [key, value] of form.entries()) {
-    const match = /^values\[(.+)\]$/.exec(key);
-    if (match?.[1] && typeof value === 'string') rawValues.set(match[1], value);
+    if (typeof value !== 'string') continue;
+    const match = /^values\[(.+?)\](?:\[\])?$/.exec(key);
+    if (!match?.[1]) continue;
+    const fieldId = match[1];
+    const list = rawValues.get(fieldId) ?? [];
+    list.push(value);
+    rawValues.set(fieldId, list);
   }
   const completed = form.get('completed') === 'true';
   const existingValues = safeJsonParse<FieldValues>(submitter.values_json, {});
   const ownFields = signerFieldsFor(submission, submitter);
   const partial: FieldValues = {};
+  const cleared = new Set<string>();
 
   for (const field of ownFields) {
-    const raw = rawValues.get(field.id);
-    if (raw === undefined) continue;
+    const rawList = rawValues.get(field.id);
+    if (rawList === undefined) continue;
+    const raw = rawList[0] ?? '';
+
     if (field.type === 'signature' || field.type === 'initials') {
       const existing = existingValues[field.id];
       if (raw.startsWith('val-')) {
@@ -692,6 +1191,10 @@ pageRoutes.post('/s/:token', async (c) => {
       }
       if (raw.startsWith('data:image/')) {
         partial[field.id] = { imageDataUrl: raw };
+        continue;
+      }
+      if (!raw) {
+        cleared.add(field.id);
         continue;
       }
       const dataUrl = await readAttachmentDataUrl(c.env, submission.id, submitter.id, raw);
@@ -705,17 +1208,58 @@ pageRoutes.post('/s/:token', async (c) => {
     if (field.type === 'date') {
       const text = normalizeDateValue(raw);
       if (text) partial[field.id] = { text };
+      else cleared.add(field.id);
+      continue;
+    }
+    if (field.type === 'multiple') {
+      const selections = rawList.map((item) => item.trim()).filter(Boolean);
+      if (selections.length > 0) partial[field.id] = { selections };
+      else cleared.add(field.id);
+      continue;
+    }
+    if (field.type === 'image' || field.type === 'stamp') {
+      if (!raw) {
+        cleared.add(field.id);
+        continue;
+      }
+      const refs = await resolveAttachmentRefs(c.env, submission.id, submitter.id, [raw]);
+      if (refs.length > 0) partial[field.id] = { attachments: refs };
+      continue;
+    }
+    if (field.type === 'file') {
+      const ids = rawList.filter(Boolean);
+      if (ids.length === 0) {
+        cleared.add(field.id);
+        continue;
+      }
+      const refs = await resolveAttachmentRefs(c.env, submission.id, submitter.id, ids);
+      partial[field.id] = { attachments: refs };
       continue;
     }
     partial[field.id] = { text: raw.slice(0, 500) };
   }
 
   const merged: FieldValues = { ...existingValues, ...partial };
+  for (const fieldId of cleared) delete merged[fieldId];
 
   if (!completed) {
     await c.env.DB.prepare('UPDATE submitters SET values_json = ? WHERE id = ?')
       .bind(JSON.stringify(merged), submitter.id)
       .run();
+    dispatchWebhooks(
+      c.env,
+      'form.started',
+      serializeSubmitterForWebhook({
+        id: submitter.id,
+        submissionId: submission.id,
+        roleName: submitter.role_name,
+        name: submitter.name,
+        email: submitter.email,
+        token: submitter.token,
+        status: submitter.status,
+      }),
+      waitUntilOf(c),
+    );
     return c.json({ ok: true });
   }
 
@@ -724,6 +1268,8 @@ pageRoutes.post('/s/:token', async (c) => {
     submitter,
     values: merged,
     ...clientMeta(c),
+    origin: new URL(c.req.url).origin,
+    waitUntil: waitUntilOf(c),
   });
   if (!result.ok) {
     const status = result.status === 409 ? 409 : 422;
@@ -752,24 +1298,31 @@ pageRoutes.post('/s/:token/upload', async (c) => {
   }
   const file = form.get('file');
   if (!(file instanceof File)) return c.json({ error: 'File is missing' }, 422);
-  const contentType = file.type === 'image/jpeg' || file.type === 'image/webp' ? file.type : 'image/png';
-  if (file.size === 0 || file.size > 2 * 1024 * 1024) {
-    return c.json({ error: 'Signature image is too large' }, 422);
+  if (file.size === 0) return c.json({ error: 'The uploaded file is empty' }, 422);
+  if (file.size > 10 * 1024 * 1024) return c.json({ error: 'File is too large' }, 422);
+  let contentType = file.type || 'application/octet-stream';
+  if (contentType === 'application/octet-stream') {
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.png')) contentType = 'image/png';
+    else if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) contentType = 'image/jpeg';
+    else if (lower.endsWith('.webp')) contentType = 'image/webp';
+    else if (lower.endsWith('.gif')) contentType = 'image/gif';
   }
   const bytes = new Uint8Array(await file.arrayBuffer());
   const id = newId();
   const r2Key = `signer-attachments/${id}`;
   const now = nowIso();
+  const filename = (file.name || 'attachment').slice(0, 120);
   await c.env.DOCS.put(r2Key, bytes, { httpMetadata: { contentType } });
   await c.env.DB.prepare(
     'INSERT INTO signer_attachments (id, submission_id, submitter_id, r2_key, filename, content_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
   )
-    .bind(id, submission.id, submitter.id, r2Key, (file.name || 'signature.png').slice(0, 120), contentType, now)
+    .bind(id, submission.id, submitter.id, r2Key, filename, contentType, now)
     .run();
   return c.json({
     uuid: id,
     url: `/s/${token}/attachments/${id}`,
-    filename: (file.name || 'signature.png').slice(0, 120),
+    filename,
     content_type: contentType,
     created_at: now,
     signed_uuid: id,
@@ -782,7 +1335,6 @@ pageRoutes.get('/s/:token/attachments/:id', async (c) => {
   if (!loaded) return c.text('Not found', 404);
   const { submission, submitter } = loaded;
   const id = c.req.param('id');
-  // Stored values of already-saved signatures are served directly from the submitter values.
   if (id.startsWith('val-')) {
     const fieldId = id.slice(4);
     const values = safeJsonParse<FieldValues>(submitter.values_json, {});
@@ -793,16 +1345,271 @@ pageRoutes.get('/s/:token/attachments/:id', async (c) => {
     return new Response(bytes, { headers: { 'Content-Type': match[1]!, 'Cache-Control': 'private, no-store' } });
   }
   const row = await c.env.DB.prepare(
-    'SELECT r2_key, content_type FROM signer_attachments WHERE id = ? AND submission_id = ? AND submitter_id = ?',
+    'SELECT r2_key, content_type, filename FROM signer_attachments WHERE id = ? AND submission_id = ? AND submitter_id = ?',
   )
     .bind(id, submission.id, submitter.id)
-    .first<{ r2_key: string; content_type: string }>();
+    .first<{ r2_key: string; content_type: string; filename: string }>();
   if (!row) return c.text('Not found', 404);
   const object = await c.env.DOCS.get(row.r2_key);
   if (!object) return c.text('Not found', 404);
   return new Response(object.body, {
-    headers: { 'Content-Type': row.content_type, 'Cache-Control': 'private, no-store' },
+    headers: {
+      'Content-Type': row.content_type,
+      'Content-Disposition': `inline; filename="${row.filename.replace(/["\\\r\n]/g, '_')}"`,
+      'Cache-Control': 'private, no-store',
+    },
   });
 });
 
 pageRoutes.post('/s/:token/view', (c) => c.json({ ok: true }));
+
+/* ------------------------------------------------------------------ */
+/* Settings                                                            */
+/* ------------------------------------------------------------------ */
+
+pageRoutes.get('/settings', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  return c.redirect('/settings/profile', 302);
+});
+
+pageRoutes.get('/settings/profile', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const flash = c.req.query('flash');
+  return c.html(
+    standardPage({
+      title: 'DocuSeal',
+      user,
+      path: '/settings/profile',
+      body: settingsProfileBody({
+        user,
+        firstName: '',
+        flash: flash === 'profile' || flash === 'password' ? flash : null,
+      }),
+      flash: queryFlash(c),
+    }),
+  );
+});
+
+pageRoutes.post('/settings/profile', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const form = await readUrlEncoded(c);
+  const firstName = (form.get('first_name') ?? '').trim();
+  const lastName = (form.get('last_name') ?? '').trim();
+  const email = (form.get('email') ?? '').trim().toLowerCase();
+  const rerender = (message: string) =>
+    c.html(
+      standardPage({
+        title: 'DocuSeal',
+        user,
+        path: '/settings/profile',
+        body: settingsProfileBody({ user: { ...user, email: email || user.email }, firstName, flash: null }),
+        flash: { type: 'alert', message },
+      }),
+      200,
+    );
+  if (!firstName) return rerender('First name is required.');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return rerender('Email is not valid.');
+  try {
+    await c.env.DB.prepare('UPDATE users SET name = ?, email = ? WHERE id = ?')
+      .bind(`${firstName} ${lastName}`.trim(), email, user.id)
+      .run();
+  } catch {
+    return rerender('That email address is already in use.');
+  }
+  return c.redirect('/settings/profile?flash=profile', 303);
+});
+
+pageRoutes.post('/settings/profile/password', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const form = await readUrlEncoded(c);
+  const currentPassword = form.get('current_password') ?? '';
+  const newPassword = form.get('new_password') ?? '';
+  const confirmation = form.get('password_confirmation') ?? '';
+  const rerender = (message: string) =>
+    c.html(
+      standardPage({
+        title: 'DocuSeal',
+        user,
+        path: '/settings/profile',
+        body: settingsProfileBody({ user, firstName: '', flash: null }),
+        flash: { type: 'alert', message },
+      }),
+      200,
+    );
+  const row = await c.env.DB.prepare('SELECT password_hash FROM users WHERE id = ?')
+    .bind(user.id)
+    .first<{ password_hash: string }>();
+  if (!row || !(await verifyPassword(currentPassword, row.password_hash))) {
+    return rerender('Current password is incorrect.');
+  }
+  if (newPassword.length < 8) return rerender('Password must be at least 8 characters.');
+  if (newPassword !== confirmation) return rerender('Password confirmation does not match.');
+  const passwordHash = await hashPassword(newPassword);
+  await c.env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(passwordHash, user.id).run();
+  await c.env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run();
+  await createSession(c, user.id);
+  return c.redirect('/settings/profile?flash=password', 303);
+});
+
+pageRoutes.get('/settings/api', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const row = await getApiTokenRow(c.env, user.id);
+  return c.html(
+    standardPage({
+      title: 'DocuSeal - API',
+      user,
+      path: '/settings/api',
+      body: settingsApiBody({
+        user,
+        tokenPrefix: row?.prefix ?? null,
+        tokenMasked: row ? maskApiToken(row.prefix) : null,
+        origin: new URL(c.req.url).origin,
+      }),
+      flash: queryFlash(c),
+    }),
+  );
+});
+
+pageRoutes.post('/settings/api/rotate', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const created = await createApiToken(c.env, user.id);
+  return c.html(
+    standardPage({
+      title: 'DocuSeal - API',
+      user,
+      path: '/settings/api',
+      body: settingsApiBody({
+        user,
+        tokenPrefix: created.prefix,
+        tokenMasked: maskApiToken(created.prefix),
+        newToken: created.token,
+        origin: new URL(c.req.url).origin,
+      }),
+    }),
+  );
+});
+
+async function renderWebhooks(c: Context<AppBindings>, flash?: string | null): Promise<Response> {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const result = await c.env.DB.prepare('SELECT * FROM webhook_urls ORDER BY created_at DESC').all<WebhookUrlRow>();
+  const webhooks: WebhookView[] = [];
+  for (const row of result.results ?? []) {
+    const last = await c.env.DB.prepare(
+      'SELECT status, response_status, created_at FROM webhook_events WHERE webhook_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+    )
+      .bind(row.id)
+      .first<{ status: string; response_status: number | null; created_at: string }>();
+    webhooks.push({
+      id: row.id,
+      url: row.url,
+      events: webhookEvents(row),
+      secret: row.secret,
+      hmacSecret: row.hmac_secret,
+      lastStatus: last?.status ?? null,
+      lastResponseStatus: last?.response_status ?? null,
+      lastAt: last?.created_at ?? null,
+    });
+  }
+  return c.html(
+    standardPage({
+      title: 'DocuSeal - Webhooks',
+      user,
+      path: '/settings/webhooks',
+      body: settingsWebhooksBody({
+        webhooks,
+        availableEvents: WEBHOOK_EVENTS,
+        defaultEvents: DEFAULT_WEBHOOK_EVENTS,
+        flash: flash ?? null,
+      }),
+      flash: queryFlash(c),
+    }),
+  );
+}
+
+pageRoutes.get('/settings/webhooks', async (c) => renderWebhooks(c));
+
+pageRoutes.post('/settings/webhooks', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const form = await readUrlEncoded(c);
+  const url = (form.get('url') ?? '').trim();
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    return c.html(
+      standardPage({
+        title: 'DocuSeal - Webhooks',
+        user,
+        path: '/settings/webhooks',
+        body: settingsWebhooksBody({ webhooks: [], availableEvents: WEBHOOK_EVENTS, defaultEvents: DEFAULT_WEBHOOK_EVENTS }),
+        flash: { type: 'alert', message: 'Enter a valid webhook URL.' },
+      }),
+      422,
+    );
+  }
+  if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+    return c.html(
+      standardPage({
+        title: 'DocuSeal - Webhooks',
+        user,
+        path: '/settings/webhooks',
+        body: settingsWebhooksBody({ webhooks: [], availableEvents: WEBHOOK_EVENTS, defaultEvents: DEFAULT_WEBHOOK_EVENTS }),
+        flash: { type: 'alert', message: 'Webhook URL must start with http:// or https://.' },
+      }),
+      422,
+    );
+  }
+  const selectedEvents = form
+    .getAll('events[]')
+    .filter((event): event is string => WEBHOOK_EVENTS.includes(event as (typeof WEBHOOK_EVENTS)[number]));
+  const events = selectedEvents.length > 0 ? [...new Set(selectedEvents)] : [...DEFAULT_WEBHOOK_EVENTS];
+  const now = nowIso();
+  await c.env.DB.prepare(
+    'INSERT INTO webhook_urls (id, url, events_json, secret, hmac_secret, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  )
+    .bind(newId(), parsedUrl.toString(), JSON.stringify(events), '{}', generateHmacSecret(), now, now)
+    .run();
+  return redirectNotice('/settings/webhooks', 'Webhook URL has been saved.');
+});
+
+pageRoutes.post('/settings/webhooks/:id/delete', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  await c.env.DB.prepare('DELETE FROM webhook_events WHERE webhook_id = ?').bind(c.req.param('id')).run();
+  await c.env.DB.prepare('DELETE FROM webhook_urls WHERE id = ?').bind(c.req.param('id')).run();
+  return redirectNotice('/settings/webhooks', 'Webhook URL has been deleted.');
+});
+
+pageRoutes.get('/settings/users', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const result = await c.env.DB.prepare('SELECT id, name, email, created_at FROM users ORDER BY created_at ASC').all<{
+    id: string;
+    name: string;
+    email: string;
+    created_at: string;
+  }>();
+  return c.html(
+    standardPage({
+      title: 'DocuSeal - Users',
+      user,
+      path: '/settings/users',
+      body: settingsUsersBody({
+        users: (result.results ?? []).map((row) => ({
+          id: row.id,
+          name: row.name,
+          email: row.email,
+          createdAt: row.created_at,
+        })),
+      }),
+    }),
+  );
+});

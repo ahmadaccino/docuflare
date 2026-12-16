@@ -1,11 +1,18 @@
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import type { PDFFont, PDFPage, RGB } from 'pdf-lib';
+import type { PDFFont, PDFImage, PDFPage, RGB } from 'pdf-lib';
 import type { FieldArea, TemplateField, FieldValue, FieldValues } from '@shared/types';
 import { base64Decode } from '../lib';
 
 export interface FillDocument {
   id: string;
   bytes: Uint8Array;
+}
+
+export interface FillAttachment {
+  id: string;
+  bytes: Uint8Array;
+  contentType: string;
+  filename: string;
 }
 
 export interface AuditSubmitter {
@@ -102,11 +109,20 @@ export function formatDateValue(value: string): string {
   return `${iso[2]}/${iso[3]}/${iso[1]}`;
 }
 
+function hexToRgb(hex: unknown): RGB | null {
+  if (typeof hex !== 'string') return null;
+  const match = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!match?.[1]) return null;
+  const n = Number.parseInt(match[1], 16);
+  return rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255);
+}
+
 interface Box {
   x: number;
   yBottom: number;
   w: number;
   h: number;
+  top: number;
 }
 
 function boxFor(page: PDFPage, area: FieldArea): Box {
@@ -116,89 +132,8 @@ function boxFor(page: PDFPage, area: FieldArea): Box {
     yBottom: height - (area.y + area.h) * height,
     w: area.w * width,
     h: area.h * height,
+    top: height - area.y * height,
   };
-}
-
-function drawFittedText(page: PDFPage, rawText: string, box: Box, font: PDFFont): void {
-  const text = sanitizeForWinAnsi(rawText.trim());
-  if (!text) return;
-  const padding = Math.min(2, box.w * 0.05, box.h * 0.1);
-  const maxWidth = Math.max(1, box.w - padding * 2);
-  const maxHeight = Math.max(1, box.h - padding * 2);
-  let size = Math.min(maxHeight * 0.95, 18);
-  const measured = font.widthOfTextAtSize(text, size);
-  if (measured > maxWidth) size = Math.max(4, (size * maxWidth) / measured);
-  const textHeight = font.heightAtSize(size);
-  const y = box.yBottom + padding + Math.max(0, (maxHeight - textHeight) / 2);
-  page.drawText(text, {
-    x: box.x + padding,
-    y,
-    size,
-    font,
-    color: INK,
-    maxWidth: maxWidth + 0.5,
-  });
-}
-
-function drawCheck(page: PDFPage, box: Box): void {
-  const thickness = Math.max(1, Math.min(box.w, box.h) * 0.11);
-  page.drawLine({
-    start: { x: box.x + box.w * 0.16, y: box.yBottom + box.h * 0.46 },
-    end: { x: box.x + box.w * 0.4, y: box.yBottom + box.h * 0.16 },
-    thickness,
-    color: INK,
-  });
-  page.drawLine({
-    start: { x: box.x + box.w * 0.4, y: box.yBottom + box.h * 0.16 },
-    end: { x: box.x + box.w * 0.86, y: box.yBottom + box.h * 0.84 },
-    thickness,
-    color: INK,
-  });
-}
-
-async function drawField(
-  out: PDFDocument,
-  page: PDFPage,
-  area: FieldArea,
-  field: TemplateField,
-  value: FieldValue,
-  font: PDFFont,
-): Promise<void> {
-  const box = boxFor(page, area);
-  if (field.type === 'signature' || field.type === 'initials') {
-    if (!value.imageDataUrl) return;
-    const png = decodePngDataUrl(value.imageDataUrl);
-    if (!png) return;
-    const image = await out.embedPng(png);
-    const scale = Math.min(box.w / image.width, box.h / image.height);
-    const drawW = image.width * scale;
-    const drawH = image.height * scale;
-    page.drawImage(image, {
-      x: box.x + (box.w - drawW) / 2,
-      y: box.yBottom + (box.h - drawH) / 2,
-      width: drawW,
-      height: drawH,
-    });
-    return;
-  }
-  if (field.type === 'checkbox') {
-    if (value.checked) drawCheck(page, box);
-    return;
-  }
-  if (field.type === 'date') {
-    if (value.text) drawFittedText(page, formatDateValue(value.text), box, font);
-    return;
-  }
-  if (value.text) drawFittedText(page, value.text, box, font);
-}
-
-interface AuditBlock {
-  text: string;
-  font: PDFFont;
-  size: number;
-  color: RGB;
-  gapBefore: number;
-  indent: number;
 }
 
 function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
@@ -214,7 +149,21 @@ function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): 
     for (const word of words) {
       const candidate = current ? `${current} ${word}` : word;
       if (font.widthOfTextAtSize(candidate, size) <= maxWidth || !current) {
-        current = candidate;
+        if (!current && font.widthOfTextAtSize(word, size) > maxWidth) {
+          // Break a single overlong word into chunks.
+          let chunk = '';
+          for (const ch of word) {
+            if (font.widthOfTextAtSize(chunk + ch, size) > maxWidth && chunk) {
+              lines.push(chunk);
+              chunk = ch;
+            } else {
+              chunk += ch;
+            }
+          }
+          current = chunk;
+        } else {
+          current = candidate;
+        }
       } else {
         lines.push(current);
         current = word;
@@ -223,6 +172,303 @@ function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): 
     if (current) lines.push(current);
   }
   return lines;
+}
+
+/**
+ * Draws text inside the field box using upstream's defaults: a base font size derived from the page
+ * size (11pt on Letter/A4), left aligned and vertically centered, shrinking (÷1.4 then ÷1.9) until
+ * the wrapped text fits the box. Gives a 1pt inner margin like upstream's TEXT_LEFT_MARGIN/TOP_MARGIN.
+ */
+function drawFittedText(
+  page: PDFPage,
+  rawText: string,
+  box: Box,
+  font: PDFFont,
+  options: { font?: PDFFont; fontSize?: number; color?: RGB; align?: 'left' | 'center' | 'right'; valign?: 'top' | 'center' | 'bottom' } = {},
+): void {
+  const text = sanitizeForWinAnsi(rawText.trim());
+  if (!text) return;
+  const drawFont = options.font ?? font;
+  const pageMin = Math.min(page.getSize().width, page.getSize().height);
+  let size = options.fontSize && options.fontSize > 0 ? options.fontSize : Math.round((pageMin / 595) * 11);
+  if (!Number.isFinite(size) || size < 4) size = 8;
+  const margin = 1;
+  const maxWidth = Math.max(1, box.w - margin * 2);
+  const maxHeight = Math.max(1, box.h - margin * 2);
+  const align = options.align ?? 'left';
+  const valign = options.valign ?? 'center';
+
+  const layout = (candidate: number) => {
+    const lines = wrapText(text, drawFont, candidate, maxWidth);
+    const lineHeight = candidate * 1.25;
+    return { lines, height: lines.length * lineHeight };
+  };
+
+  let current = layout(size);
+  if (current.height > maxHeight + 1) {
+    size = Math.max(4, Math.floor(size / 1.4));
+    current = layout(size);
+  }
+  if (current.height > maxHeight + 1) {
+    size = Math.max(3, Math.floor(size / 1.9));
+    current = layout(size);
+  }
+  const lineHeight = size * 1.25;
+
+  let top: number;
+  if (valign === 'top') top = box.top - margin;
+  else if (valign === 'bottom') top = box.yBottom + margin + current.height;
+  else top = box.top - (box.h - current.height) / 2;
+
+  let y = top;
+  for (const line of current.lines) {
+    const width = drawFont.widthOfTextAtSize(line, size);
+    let x = box.x + margin;
+    if (align === 'center') x = box.x + (box.w - width) / 2;
+    else if (align === 'right') x = box.x + box.w - margin - width;
+    page.drawText(line, {
+      x,
+      y: y - size * 0.82,
+      size,
+      font: drawFont,
+      color: options.color ?? INK,
+    });
+    y -= lineHeight;
+  }
+}
+
+/** Upstream draws its check icon uniformly scaled and centered in the field box. */
+function drawCheck(page: PDFPage, box: Box, color: RGB): void {
+  const size = Math.min(box.w, box.h) * 0.82;
+  if (size <= 0.5) return;
+  const thickness = Math.max(0.6, size * 0.11);
+  const left = box.x + (box.w - size) / 2;
+  const bottom = box.yBottom + (box.h - size) / 2;
+  page.drawLine({
+    start: { x: left + size * 0.14, y: bottom + size * 0.5 },
+    end: { x: left + size * 0.4, y: bottom + size * 0.16 },
+    thickness,
+    color,
+  });
+  page.drawLine({
+    start: { x: left + size * 0.4, y: bottom + size * 0.16 },
+    end: { x: left + size * 0.86, y: bottom + size * 0.84 },
+    thickness,
+    color,
+  });
+}
+
+async function embedAttachmentImage(out: PDFDocument, attachment: FillAttachment): Promise<PDFImage | null> {
+  const bytes = attachment.bytes;
+  const magic = new TextDecoder().decode(bytes.slice(0, 4));
+  const type = attachment.contentType.toLowerCase();
+  if (magic.startsWith('%PDF')) return null;
+  if (type === 'image/png' || (bytes[0] === 0x89 && bytes[1] === 0x50)) {
+    try {
+      return await out.embedPng(bytes);
+    } catch {
+      return null;
+    }
+  }
+  if (type === 'image/jpeg' || type === 'image/jpg' || (bytes[0] === 0xff && bytes[1] === 0xd8)) {
+    try {
+      return await out.embedJpg(bytes);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function drawImageContained(page: PDFPage, image: PDFImage, box: Box): void {
+  const scale = Math.min(box.w / image.width, box.h / image.height);
+  const drawW = image.width * scale;
+  const drawH = image.height * scale;
+  page.drawImage(image, {
+    x: box.x + (box.w - drawW) / 2,
+    y: box.yBottom + (box.h - drawH) / 2,
+    width: drawW,
+    height: drawH,
+  });
+}
+
+function applyMask(value: string, mask: unknown): string {
+  if (typeof mask !== 'string' || !mask) return value;
+  // The mask preference is a format string with 0 placeholders (e.g. "000-00-0000").
+  let index = 0;
+  let out = '';
+  for (const ch of mask) {
+    if (ch === '0') {
+      out += value[index] ?? '';
+      index += 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out || value;
+}
+
+async function drawField(
+  out: PDFDocument,
+  page: PDFPage,
+  area: FieldArea,
+  field: TemplateField,
+  value: FieldValue,
+  font: PDFFont,
+  attachments: Map<string, FillAttachment>,
+): Promise<void> {
+  const box = boxFor(page, area);
+  const preferences = field.preferences ?? {};
+  const color = hexToRgb(preferences.color) ?? INK;
+  const bg = hexToRgb(preferences.background);
+  const prefsFontSize =
+    typeof preferences.font_size === 'number' && preferences.font_size > 0
+      ? Math.round(preferences.font_size)
+      : typeof preferences.font_size === 'string' && Number(preferences.font_size) > 0
+        ? Math.round(Number(preferences.font_size))
+        : undefined;
+  const align = preferences.align === 'center' || preferences.align === 'right' ? preferences.align : 'left';
+  const valign =
+    preferences.valign === 'top' || preferences.valign === 'bottom' ? preferences.valign : 'center';
+
+  if (bg) {
+    page.drawRectangle({
+      x: box.x,
+      y: box.yBottom,
+      width: box.w,
+      height: box.h,
+      color: bg,
+    });
+  }
+
+  if (field.type === 'signature' || field.type === 'initials') {
+    if (!value.imageDataUrl) return;
+    const png = decodePngDataUrl(value.imageDataUrl);
+    if (!png) return;
+    try {
+      const image = await out.embedPng(png);
+      drawImageContained(page, image, box);
+    } catch {
+      // Ignore invalid embedded image rather than breaking the whole document.
+    }
+    return;
+  }
+
+  if (field.type === 'checkbox') {
+    if (value.checked) drawCheck(page, box, color);
+    return;
+  }
+
+  if (field.type === 'multiple' || field.type === 'radio') {
+    if (field.type === 'multiple') {
+      if (area.optionUuid) {
+        const index = (field.options ?? []).findIndex((option) => option.uuid === area.optionUuid);
+        if (index >= 0) {
+          const optionName = field.options?.[index]?.value || `Option ${index + 1}`;
+          if ((value.selections ?? []).includes(optionName)) drawCheck(page, box, color);
+        }
+      } else if ((value.selections ?? []).length > 0) {
+        drawFittedText(page, value.selections!.join(', '), box, font, { fontSize: prefsFontSize, color, align, valign });
+      }
+      return;
+    }
+    if (area.optionUuid) {
+      const index = (field.options ?? []).findIndex((option) => option.uuid === area.optionUuid);
+      if (index >= 0) {
+        const optionName = field.options?.[index]?.value || `Option ${index + 1}`;
+        if (value.text === optionName) drawCheck(page, box, color);
+      }
+    } else if (value.text) {
+      drawFittedText(page, value.text, box, font, { fontSize: prefsFontSize, color, align, valign });
+    }
+    return;
+  }
+
+  if (field.type === 'select') {
+    if (value.text) drawFittedText(page, value.text, box, font, { fontSize: prefsFontSize, color, align, valign });
+    return;
+  }
+
+  if (field.type === 'image' || field.type === 'stamp') {
+    const attachment = value.attachments?.[0] ? attachments.get(value.attachments[0].id) : undefined;
+    if (!attachment) return;
+    const image = await embedAttachmentImage(out, attachment);
+    if (image) {
+      drawImageContained(page, image, box);
+    } else {
+      drawFittedText(page, attachment.filename, box, font, { fontSize: prefsFontSize, color, align, valign });
+    }
+    return;
+  }
+
+  if (field.type === 'file') {
+    const names = (value.attachments ?? [])
+      .map((item) => attachments.get(item.id)?.filename ?? item.filename ?? 'attachment')
+      .filter(Boolean);
+    if (names.length > 0) {
+      drawFittedText(page, names.join(', '), box, font, { fontSize: prefsFontSize, color, align, valign });
+    }
+    return;
+  }
+
+  if (field.type === 'cells') {
+    const raw = value.text ?? '';
+    if (!raw) return;
+    const masked = applyMask(raw, preferences.mask);
+    // Draw each character in its own cell when cellW is available, otherwise a fitted string.
+    const cellW = area.cellW && area.cellW > 0 ? area.cellW * page.getSize().width : 0;
+    if (cellW > 0) {
+      const pageMin = Math.min(page.getSize().width, page.getSize().height);
+      let size = prefsFontSize ?? Math.round((pageMin / 595) * 11);
+      const chars = masked.split('');
+      const perRow = Math.max(1, Math.floor(box.w / cellW));
+      const rowHeight = box.h / Math.max(1, Math.ceil(chars.length / perRow));
+      while (size > 4 && font.heightAtSize(size) > rowHeight + 1) size = Math.floor(size / 1.2);
+      chars.forEach((ch, index) => {
+        if (!ch.trim()) return;
+        const row = Math.floor(index / perRow);
+        const col = index % perRow;
+        const cellX = box.x + col * cellW;
+        const cellTop = box.top - row * rowHeight;
+        const w = font.widthOfTextAtSize(ch, size);
+        page.drawText(ch, {
+          x: cellX + (cellW - w) / 2,
+          y: cellTop - (rowHeight + size * 0.7) / 2,
+          size,
+          font,
+          color,
+        });
+      });
+    } else {
+      drawFittedText(page, masked, box, font, { fontSize: prefsFontSize, color, align, valign });
+    }
+    return;
+  }
+
+  if (field.type === 'date') {
+    if (value.text) {
+      drawFittedText(page, formatDateValue(value.text), box, font, {
+        fontSize: prefsFontSize,
+        color,
+        align,
+        valign,
+      });
+    }
+    return;
+  }
+
+  if (value.text) {
+    drawFittedText(page, value.text, box, font, { fontSize: prefsFontSize, color, align, valign });
+  }
+}
+
+interface AuditBlock {
+  text: string;
+  font: PDFFont;
+  size: number;
+  color: RGB;
+  gapBefore: number;
+  indent: number;
 }
 
 function addAuditPages(pdf: PDFDocument, bold: PDFFont, regular: PDFFont, audit: AuditInfo): void {
@@ -352,10 +598,12 @@ export async function buildSignedPdf(input: {
   fields: TemplateField[];
   values: FieldValues;
   audit: AuditInfo;
+  attachments?: Record<string, FillAttachment>;
 }): Promise<Uint8Array> {
   const out = await PDFDocument.create();
   const font = await out.embedFont(StandardFonts.Helvetica);
   const bold = await out.embedFont(StandardFonts.HelveticaBold);
+  const attachments = new Map<string, FillAttachment>(Object.entries(input.attachments ?? {}));
 
   const pagesByDoc = new Map<string, PDFPage[]>();
   for (const doc of input.documents) {
@@ -375,7 +623,7 @@ export async function buildSignedPdf(input: {
     for (const area of field.areas) {
       const page = pagesByDoc.get(area.documentId)?.[area.page];
       if (!page) continue;
-      await drawField(out, page, area, field, value, font);
+      await drawField(out, page, area, field, value, font, attachments);
     }
   }
 

@@ -1,4 +1,19 @@
-export const FIELD_TYPES = ['signature', 'initials', 'text', 'date', 'checkbox'] as const;
+export const FIELD_TYPES = [
+  'signature',
+  'initials',
+  'text',
+  'date',
+  'checkbox',
+  'number',
+  'select',
+  'radio',
+  'multiple',
+  'image',
+  'file',
+  'stamp',
+  'cells',
+  'phone',
+] as const;
 
 export type FieldType = (typeof FIELD_TYPES)[number];
 
@@ -8,7 +23,24 @@ export const FIELD_TYPE_LABELS: Record<FieldType, string> = {
   text: 'Text',
   date: 'Date',
   checkbox: 'Checkbox',
+  number: 'Number',
+  select: 'Select',
+  radio: 'Radio',
+  multiple: 'Multiple',
+  image: 'Image',
+  file: 'File',
+  stamp: 'Stamp',
+  cells: 'Cells',
+  phone: 'Phone',
 };
+
+/** Types that carry an upstream `options` array ({ value, uuid }). */
+export const OPTION_FIELD_TYPES: readonly FieldType[] = ['select', 'radio', 'multiple'];
+
+export interface FieldOption {
+  value: string;
+  uuid: string;
+}
 
 export interface FieldArea {
   documentId: string;
@@ -18,6 +50,10 @@ export interface FieldArea {
   y: number;
   w: number;
   h: number;
+  /** Radio / multiple option area association (upstream `option_uuid`). */
+  optionUuid?: string;
+  /** Cells field cell width as a fraction of the area width (upstream `cell_w`). */
+  cellW?: number;
 }
 
 export interface TemplateField {
@@ -27,6 +63,14 @@ export interface TemplateField {
   required: boolean;
   submitterId: string;
   areas: FieldArea[];
+  /** Upstream options editor data (select / radio / multiple only). */
+  options?: FieldOption[];
+  preferences?: Record<string, unknown>;
+  defaultValue?: unknown;
+  description?: string;
+  title?: string;
+  readonly?: boolean;
+  validation?: Record<string, unknown>;
 }
 
 export interface TemplateSubmitter {
@@ -49,6 +93,19 @@ export interface TemplateDetail {
   documents: DocumentMeta[];
   createdAt: string;
   updatedAt: string;
+  archivedAt?: string | null;
+  preferences?: TemplatePreferences;
+}
+
+export interface TemplatePreferences {
+  /** 'preserved' enforces the signing order; 'any' (default) lets everyone sign right away. */
+  signingOrder?: 'preserved' | 'any';
+  /** Default email subject / message for requests sent from this template. */
+  subject?: string;
+  message?: string;
+  completedMessage?: string;
+  /** Default number of days until the signing link expires (optional). */
+  expireDays?: number | null;
 }
 
 export interface TemplateSummary {
@@ -60,6 +117,13 @@ export interface TemplateSummary {
   submissionCount: number;
   createdAt: string;
   updatedAt: string;
+  archivedAt?: string | null;
+}
+
+export interface StoredAttachment {
+  id: string;
+  filename: string;
+  contentType: string;
 }
 
 export interface FieldValue {
@@ -67,6 +131,10 @@ export interface FieldValue {
   checked?: boolean;
   /** PNG data URL for signature / initials drawn on the signer's canvas. */
   imageDataUrl?: string;
+  /** Selected option values for `multiple` fields. */
+  selections?: string[];
+  /** Uploaded attachments for image / stamp / file fields. */
+  attachments?: StoredAttachment[];
 }
 
 export type FieldValues = Record<string, FieldValue>;
@@ -78,7 +146,7 @@ export interface SignerLink {
   email: string | null;
   token: string;
   url: string;
-  emailStatus: 'sent' | 'not_configured' | 'failed';
+  emailStatus: 'sent' | 'not_configured' | 'failed' | 'deferred';
 }
 
 export interface SubmissionSummary {
@@ -91,6 +159,7 @@ export interface SubmissionSummary {
   completedCount: number;
   createdAt: string;
   completedAt: string | null;
+  archivedAt?: string | null;
 }
 
 export interface SubmissionSubmitter {
@@ -131,6 +200,7 @@ export interface SubmissionDetail {
   events: AuditEvent[];
   hasSignedPdf: boolean;
   signedPdfSize: number | null;
+  archivedAt?: string | null;
 }
 
 export interface SignPageData {

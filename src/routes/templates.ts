@@ -1,10 +1,18 @@
 import { Hono } from 'hono';
-import type { DocumentMeta, TemplateDetail, TemplateSummary, TemplateField, TemplateSubmitter } from '@shared/types';
+import type {
+  DocumentMeta,
+  TemplateDetail,
+  TemplatePreferences,
+  TemplateSummary,
+  TemplateField,
+  TemplateSubmitter,
+} from '@shared/types';
 import { fail, zodMessage, type AppBindings } from '../http';
 import { newId, nowIso, safeJsonParse } from '../lib';
 import { storePdfDocument } from '../documents';
-import { requireAuth } from '../middleware';
+import { isRestRequest, requireAuth } from '../middleware';
 import { templateInputSchema, type TemplateInput } from '../schemas';
+import { builderTemplatePayload } from '../compat';
 
 
 export interface TemplateRow {
@@ -14,6 +22,12 @@ export interface TemplateRow {
   fields_json: string;
   created_at: string;
   updated_at: string;
+  archived_at?: string | null;
+  preferences_json?: string | null;
+}
+
+export function templatePreferences(row: Pick<TemplateRow, 'preferences_json'>): TemplatePreferences {
+  return safeJsonParse<TemplatePreferences>(row.preferences_json ?? '{}', {});
 }
 
 export interface DocumentRow {
@@ -43,6 +57,8 @@ export function toTemplateDetail(row: TemplateRow, docs: DocumentRow[]): Templat
     documents: docs.map(toDocumentMeta),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    archivedAt: row.archived_at ?? null,
+    preferences: templatePreferences(row),
   };
 }
 
@@ -67,15 +83,8 @@ export function validateTemplateInput(input: TemplateInput, docs: DocumentRow[])
   return null;
 }
 
-templateRoutes.get('/', async (c) => {
-  const templatesResult = await c.env.DB.prepare(
-    `SELECT t.id, t.name, t.submitters_json, t.fields_json, t.created_at, t.updated_at,
-            (SELECT COUNT(*) FROM documents d WHERE d.template_id = t.id) AS document_count,
-            (SELECT COUNT(*) FROM submissions s WHERE s.template_id = t.id) AS submission_count
-       FROM templates t ORDER BY t.created_at DESC`,
-  ).all<TemplateRow & { document_count: number; submission_count: number }>();
-  const rows = templatesResult.results ?? [];
-  const summaries: TemplateSummary[] = rows.map((row) => ({
+function rowsToSummaries(rows: Array<TemplateRow & { document_count: number; submission_count: number }>): TemplateSummary[] {
+  return rows.map((row) => ({
     id: row.id,
     name: row.name,
     submitterCount: safeJsonParse<TemplateSubmitter[]>(row.submitters_json, []).length,
@@ -84,11 +93,115 @@ templateRoutes.get('/', async (c) => {
     submissionCount: row.submission_count,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    archivedAt: row.archived_at ?? null,
   }));
-  return c.json({ templates: summaries });
+}
+
+async function apiTemplateObject(env: AppBindings['Bindings'], row: TemplateRow) {
+  const docsResult = await env.DB.prepare('SELECT * FROM documents WHERE template_id = ? ORDER BY created_at ASC')
+    .bind(row.id)
+    .all<DocumentRow>();
+  const docs = docsResult.results ?? [];
+  const payload = builderTemplatePayload(
+    row,
+    docs,
+    safeJsonParse<TemplateSubmitter[]>(row.submitters_json, []),
+    safeJsonParse<TemplateField[]>(row.fields_json, []),
+  );
+  return { ...payload, preferences: templatePreferences(row) };
+}
+
+templateRoutes.get('/', async (c) => {
+  if (isRestRequest(c)) {
+    const rowsResult = await c.env.DB.prepare('SELECT * FROM templates ORDER BY created_at DESC').all<TemplateRow>();
+    const templates = [];
+    for (const row of rowsResult.results ?? []) templates.push(await apiTemplateObject(c.env, row));
+    return c.json(templates);
+  }
+  const templatesResult = await c.env.DB.prepare(
+    `SELECT t.id, t.name, t.submitters_json, t.fields_json, t.created_at, t.updated_at,
+            (SELECT COUNT(*) FROM documents d WHERE d.template_id = t.id) AS document_count,
+            (SELECT COUNT(*) FROM submissions s WHERE s.template_id = t.id) AS submission_count,
+            t.archived_at AS archived_at
+       FROM templates t ORDER BY t.created_at DESC`,
+  ).all<TemplateRow & { document_count: number; submission_count: number }>();
+  const rows = templatesResult.results ?? [];
+  return c.json({ templates: rowsToSummaries(rows) });
 });
 
 templateRoutes.post('/', async (c) => {
+  if (isRestRequest(c)) {
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    const id = newId();
+    const now = nowIso();
+    let name = '';
+    let submitters: TemplateSubmitter[] = [];
+    let fields: TemplateField[] = [];
+    const files: File[] = [];
+    if (contentType.includes('multipart/form-data')) {
+      const form = await c.req.formData().catch(() => null);
+      if (!form) return fail(c, 400, 'validation_error', 'Expected multipart form data');
+      const rawName = form.get('name');
+      if (typeof rawName === 'string') name = rawName.trim();
+      const rawSubs = form.get('submitters');
+      if (typeof rawSubs === 'string' && rawSubs.trim()) {
+        try {
+          const parsedSubs = JSON.parse(rawSubs);
+          if (Array.isArray(parsedSubs)) {
+            submitters = parsedSubs.map((item: Record<string, unknown>, index: number) => ({
+              id: typeof item.id === 'string' ? item.id : newId(),
+              role: String(item.role ?? item.name ?? `Signer ${index + 1}`).slice(0, 60),
+            }));
+          }
+        } catch {
+          return fail(c, 400, 'validation_error', 'submitters must be valid JSON');
+        }
+      }
+      const rawFields = form.get('fields');
+      if (typeof rawFields === 'string' && rawFields.trim()) {
+        try {
+          const parsedFields = JSON.parse(rawFields);
+          if (Array.isArray(parsedFields)) fields = parsedFields as TemplateField[];
+        } catch {
+          return fail(c, 400, 'validation_error', 'fields must be valid JSON');
+        }
+      }
+      for (const key of ['documents[]', 'documents', 'files[]', 'files']) {
+        for (const entry of form.getAll(key)) {
+          if (entry instanceof File && entry.size > 0) files.push(entry);
+        }
+      }
+    } else {
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object') return fail(c, 400, 'validation_error', 'Invalid JSON body');
+      if (typeof body.name === 'string') name = body.name.trim();
+      if (Array.isArray(body.submitters)) {
+        submitters = body.submitters.map((item: Record<string, unknown>, index: number) => ({
+          id: typeof item.id === 'string' ? item.id : typeof item.uuid === 'string' ? item.uuid : newId(),
+          role: String(item.role ?? item.name ?? `Signer ${index + 1}`).slice(0, 60),
+        }));
+      }
+      if (Array.isArray(body.fields)) fields = body.fields as TemplateField[];
+    }
+    if (!name && files[0]) name = (files[0].name || 'New Document').replace(/\.[^.]+$/, '').slice(0, 100);
+    if (!name) name = 'New Document';
+    if (submitters.length === 0) submitters = [{ id: newId(), role: 'First Party' }];
+    await c.env.DB.prepare(
+      'INSERT INTO templates (id, name, submitters_json, fields_json, preferences_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    )
+      .bind(id, name.slice(0, 120), JSON.stringify(submitters), JSON.stringify(fields), '{}', now, now)
+      .run();
+    for (const file of files) {
+      const stored = await storePdfDocument(c.env, { templateId: id, file });
+      if (!stored.ok) {
+        await c.env.DB.prepare('DELETE FROM templates WHERE id = ?').bind(id).run();
+        return fail(c, stored.status, stored.error, stored.message);
+      }
+    }
+    const row = await c.env.DB.prepare('SELECT * FROM templates WHERE id = ?').bind(id).first<TemplateRow>();
+    if (!row) return fail(c, 500, 'internal_error', 'Template was not persisted');
+    return c.json(await apiTemplateObject(c.env, row), 201);
+  }
   const parsed = templateInputSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return fail(c, 400, 'validation_error', zodMessage(parsed.error));
   const problem = validateTemplateInput(parsed.data, []);
@@ -115,6 +228,7 @@ templateRoutes.get('/:id', async (c) => {
       .all<DocumentRow>(),
   ]);
   if (!row) return fail(c, 404, 'not_found', 'Template not found');
+  if (isRestRequest(c)) return c.json(await apiTemplateObject(c.env, row));
   return c.json({ template: toTemplateDetail(row, docsResult.results ?? []) });
 });
 

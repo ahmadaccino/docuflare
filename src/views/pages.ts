@@ -6,6 +6,7 @@ import type {
   SubmissionDetail,
   TemplateDetail,
   TemplateField,
+  TemplatePreferences,
 } from '@shared/types';
 import { esc, escWbr, formatDateTime, formatLongDate, formatShortDate, jsonAttr, poweredBy, docusealBanner } from './base';
 import { svgIcon } from './icons';
@@ -23,19 +24,6 @@ const ROLE_COLORS = [
   'bg-orange-500',
   'bg-lime-500',
   'bg-indigo-500',
-];
-
-const ROLE_FIELD_COLORS = [
-  'bg-red-100',
-  'bg-sky-100',
-  'bg-emerald-100',
-  'bg-yellow-100',
-  'bg-purple-100',
-  'bg-pink-100',
-  'bg-cyan-100',
-  'bg-orange-100',
-  'bg-lime-100',
-  'bg-indigo-100',
 ];
 
 export function roleColor(index: number): string {
@@ -59,26 +47,31 @@ function dateOrDash(iso: string | null | undefined): string {
   return iso ? formatShortDate(iso) : '—';
 }
 
-function deadOrDash(value: string | null | undefined): string {
-  return value && value.trim() ? value : '—';
-}
-
 /* ------------------------------------------------------------------ */
 /* Upstream shared partial equivalents                                 */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Upstream dashboard/_toggle_view.html.erb: the DaisyUI `tooltip` class lives on a wrapper
+ * element, never on the `.btn` itself — `.tooltip` sets display:inline-block/block which would
+ * override the button's inline-flex centering and shove the icon into the top-left corner.
+ */
 export function viewToggle(selected: 'templates' | 'submissions'): string {
   const templatesClass =
     selected === 'templates'
-      ? 'btn btn-neutral hover:text-neutral-300 !rounded-lg btn-square !p-0 !btn-sm !h-8 !w-9'
-      : 'btn !border !rounded-lg btn-square !p-0 !btn-sm !h-8 !w-9';
+      ? 'btn btn-neutral !rounded-lg btn-square !p-0 hover:text-neutral-300 !btn-sm !h-8 !w-9 disabled:btn-neutral'
+      : 'btn !border !rounded-lg btn-square !p-0 !btn-sm !h-8 !w-9 disabled:btn-neutral';
   const submissionsClass =
     selected === 'submissions'
-      ? 'btn btn-neutral hover:text-neutral-300 !rounded-lg btn-square !p-0 !btn-sm !h-8 !w-9'
-      : 'btn !border !rounded-lg btn-square !p-0 !btn-sm !h-8 !w-9';
+      ? 'btn btn-neutral !rounded-lg btn-square !p-0 hover:text-neutral-300 !btn-sm !h-8 !w-9 disabled:btn-neutral'
+      : 'btn !border !rounded-lg btn-square !p-0 !btn-sm !h-8 !w-9 disabled:btn-neutral';
   return `<div class="bg-base-200 px-1.5 rounded-xl py-1 whitespace-nowrap inline-flex items-center">
-  <a href="/" class="tooltip tooltip-top tooltip-no-touch ${templatesClass}" data-tip="${esc(t('templates'))}" aria-label="${esc(t('templates'))}">${svgIcon('layout_grid', 'w-6 h-6 stroke-2')}</a>
-  <a href="/submissions" class="tooltip tooltip-top tooltip-no-touch ${submissionsClass}" data-tip="${esc(t('submissions'))}" aria-label="${esc(t('submissions'))}">${svgIcon('layout_list', 'w-6 h-6 stroke-2')}</a>
+  <span class="tooltip tooltip-top tooltip-no-touch" data-tip="${esc(t('templates'))}">
+    <a href="/" class="${templatesClass}" aria-label="${esc(t('templates'))}">${svgIcon('layout_grid', 'w-6 h-6 stroke-2')}</a>
+  </span>
+  <span class="tooltip tooltip-top tooltip-no-touch" data-tip="${esc(t('submissions'))}">
+    <a href="/submissions" class="${submissionsClass}" aria-label="${esc(t('submissions'))}">${svgIcon('layout_list', 'w-6 h-6 stroke-2')}</a>
+  </span>
 </div>`;
 }
 
@@ -118,18 +111,29 @@ function dropzoneForm(): string {
 </form>`;
 }
 
+function searchInput(opts: { action: string; q: string; hidden?: Record<string, string> }): string {
+  const hidden = Object.entries(opts.hidden ?? {})
+    .map(([name, value]) => `<input type="hidden" name="${esc(name)}" value="${esc(value)}">`)
+    .join('');
+  return `<form method="get" action="${esc(opts.action)}" class="relative w-full md:w-64">
+  ${hidden}
+  <input type="search" name="q" value="${esc(opts.q)}" placeholder="${esc(t('search'))}" aria-label="${esc(t('search'))}" class="base-input !pl-9">
+  <span class="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none">${svgIcon('search', 'w-4 h-4 opacity-60')}</span>
+</form>`;
+}
+
 /* ------------------------------------------------------------------ */
 /* Auth pages                                                          */
 /* ------------------------------------------------------------------ */
 
-export function loginBody(): string {
+export function loginBody(email = ''): string {
   return `<div class="max-w-lg mx-auto px-2">
   <h1 class="text-4xl font-bold text-center mt-8">${esc(t('sign_in'))}</h1>
   <form method="post" action="/login" class="space-y-6 mt-8">
     <div class="space-y-2" dir="auto">
       <div class="form-control">
         <label for="user_email" class="label">${esc(t('email'))}</label>
-        <input type="email" name="email" id="user_email" autofocus autocomplete="email" class="base-input">
+        <input type="email" name="email" id="user_email" value="${esc(email)}" autofocus autocomplete="email" class="base-input">
       </div>
       <div class="form-control">
         <label for="user_password" class="label">${esc(t('password'))}</label>
@@ -191,9 +195,49 @@ export interface TemplateCardView {
   name: string;
   createdAt: string;
   authorName: string;
+  archivedAt?: string | null;
+  submissionCount?: number;
 }
 
-export function templatesDashboardBody(input: { templates: TemplateCardView[] }): string {
+function templateCardActions(template: TemplateCardView): string {
+  const archived = Boolean(template.archivedAt);
+  const edit = archived
+    ? `<span class="tooltip tooltip-left tooltip-no-touch" data-tip="${esc(t('restore'))}">
+    <form method="post" action="/templates/${esc(template.id)}/restore" class="inline-flex">
+      <button type="submit" class="btn btn-xs hover:btn-outline bg-base-200 btn-circle" aria-label="${esc(t('restore'))}">${svgIcon('rotate', 'w-4 h-4')}</button>
+    </form>
+  </span>`
+    : `<span class="tooltip tooltip-left tooltip-no-touch" data-tip="${esc(t('edit'))}">
+    <a href="/templates/${esc(template.id)}/edit" class="btn btn-xs hover:btn-outline bg-base-200 btn-circle" aria-label="${esc(t('edit'))}">${svgIcon('pencil', 'w-4 h-4')}</a>
+  </span>
+  <span class="tooltip tooltip-left tooltip-no-touch" data-tip="${esc(t('send'))}">
+    <a href="/templates/${esc(template.id)}/submissions/new" class="btn btn-xs hover:btn-outline bg-base-200 btn-circle" aria-label="${esc(t('send'))}">${svgIcon('send', 'w-4 h-4')}</a>
+  </span>`;
+  const clone = `<span class="tooltip tooltip-left tooltip-no-touch" data-tip="${esc(t('clone'))}">
+    <form method="post" action="/templates/${esc(template.id)}/clone" class="inline-flex">
+      <button type="submit" class="btn btn-xs hover:btn-outline bg-base-200 btn-circle" aria-label="${esc(t('clone'))}">${svgIcon('copy', 'w-4 h-4')}</button>
+    </form>
+  </span>`;
+  const archive = archived
+    ? `<span class="tooltip tooltip-left tooltip-no-touch" data-tip="${esc(t('delete'))}">
+    <form method="post" action="/templates/${esc(template.id)}/delete" class="inline-flex" data-confirm="${esc(t('template_deletion_is_irreversible_and_will_permanently_remove_all_associated_signed_documents_with_it_are_you_sure_'))}">
+      <button type="submit" class="btn btn-xs hover:btn-outline bg-base-200 btn-circle" aria-label="${esc(t('delete'))}">${svgIcon('trash', 'w-4 h-4')}</button>
+    </form>
+  </span>`
+    : `<span class="tooltip tooltip-left tooltip-no-touch" data-tip="${esc(t('archive'))}">
+    <form method="post" action="/templates/${esc(template.id)}/archive" class="inline-flex">
+      <button type="submit" class="btn btn-xs hover:btn-outline bg-base-200 btn-circle" aria-label="${esc(t('archive'))}">${svgIcon('archive', 'w-4 h-4')}</button>
+    </form>
+  </span>`;
+  return `${edit}${clone}${archive}`;
+}
+
+export function templatesDashboardBody(input: {
+  templates: TemplateCardView[];
+  q?: string;
+  archived?: boolean;
+  hasArchived?: boolean;
+}): string {
   const cards = input.templates
     .map(
       (template) => `<div class="h-36 relative group min-w-0">
@@ -214,27 +258,38 @@ export function templatesDashboardBody(input: { templates: TemplateCardView[] })
   </a>
   <div class="absolute top-0 bottom-0 w-0 items-center hidden md:group-hover:flex" style="right: 37px">
     <div class="space-y-1">
-      <span class="tooltip tooltip-left tooltip-no-touch" data-tip="${esc(t('edit'))}">
-        <a href="/templates/${esc(template.id)}/edit" class="btn btn-xs hover:btn-outline bg-base-200 btn-circle" aria-label="${esc(t('edit'))}">${svgIcon('pencil', 'w-4 h-4')}</a>
-      </span>
-      <span class="tooltip tooltip-left tooltip-no-touch" data-tip="${esc(t('send'))}">
-        <a href="/templates/${esc(template.id)}/submissions/new?with_link=true" class="btn btn-xs hover:btn-outline bg-base-200 btn-circle" aria-label="${esc(t('send'))}">${svgIcon('send', 'w-4 h-4')}</a>
-      </span>
+      ${templateCardActions(template)}
     </div>
+  </div>
+  <div class="absolute bottom-3 right-3 flex space-x-1 md:hidden">
+    ${templateCardActions(template)}
   </div>
 </div>`,
     )
     .join('\n');
 
-  const body = `<div class="group/header flex justify-between items-center w-full mb-4">
+  const body = `<div class="group/header flex flex-wrap gap-2 justify-between items-center w-full mb-4">
   <div class="flex items-center flex-grow min-w-0">
     <div class="mr-2">${viewToggle('templates')}</div>
-    <h1 class="text-2xl truncate md:text-3xl sm:text-4xl font-bold md:block">${t('document_templates_html')}</h1>
+    <h1 class="text-2xl truncate md:text-3xl sm:text-4xl font-bold md:block">${input.archived ? esc(t('archived')) : t('document_templates_html')}</h1>
   </div>
-  <div class="flex space-x-2 items-center">${uploadFormHeader()}</div>
+  <div class="flex space-x-2 items-center">
+    ${searchInput({ action: input.archived ? '/templates/archived' : '/', q: input.q ?? '' })}
+    ${uploadFormHeader()}
+  </div>
 </div>
+${
+    input.archived
+      ? `<div class="mb-4"><a href="/" class="flex items-center space-x-0.5 font-medium">${svgIcon('arrow_left', 'w-4 h-4 stroke-2')}<span>${esc(t('back'))}</span></a></div>`
+      : ''
+  }
 ${input.templates.length > 0 ? `<div class="grid gap-4 md:grid-cols-3">${cards}</div>` : ''}
-${input.templates.length === 0 ? dropzoneForm() : ''}`;
+${input.templates.length === 0 ? (input.q ? `<div class="text-center mt-16 text-2xl font-semibold">${esc(t('templates_not_found'))}</div>` : input.archived ? `<div class="text-center mt-16 text-2xl font-semibold">${esc(t('templates_not_found'))}</div>` : dropzoneForm()) : ''}
+${
+    !input.archived && input.hasArchived
+      ? `<div class="mt-4"><a href="/templates/archived" class="link text-sm">${esc(t('view_archived'))}</a></div>`
+      : ''
+  }`;
   return body;
 }
 
@@ -262,6 +317,7 @@ export interface SubmissionCardView {
   createdAt: string;
   submitters: SubmissionCardSubmitter[];
   ownerName: string;
+  archivedAt?: string | null;
 }
 
 function downloadLinkButton(href: string, extraClass = ''): string {
@@ -277,9 +333,23 @@ function copyLinkButton(url: string, extraClass = ''): string {
   return `<button type="button" data-copy-value="${esc(url)}" data-copied-text="${esc(t('copied'))}" class="btn btn-sm max-sm:text-[13px] btn-neutral text-white md:w-36 flex ${extraClass}">
   <span class="flex items-center justify-center space-x-1 md:space-x-2">
     ${svgIcon('copy', 'w-5 h-5 max-sm:w-4 max-sm:h-4 text-white')}
-    <span class="inline">${esc(t('copy_link'))}</span>
+    <span class="inline" data-copy-label>${esc(t('copy_link'))}</span>
   </span>
 </button>`;
+}
+
+function archiveSubmissionButton(card: SubmissionCardView): string {
+  if (card.archivedAt) {
+    return `<form method="post" action="/submissions/${esc(card.id)}/restore" class="inline-flex">
+    <button type="submit" class="btn btn-outline btn-sm w-full md:w-fit" aria-label="${esc(t('unarchive'))}" title="${esc(t('unarchive'))}">${svgIcon('rotate', 'w-6 h-6')}</button>
+  </form>
+  <form method="post" action="/submissions/${esc(card.id)}/delete" class="inline-flex" data-confirm="${esc(t('submission_deletion_is_irreversible_and_will_permanently_remove_all_associated_signed_documents_with_it_are_you_sure_'))}">
+    <button type="submit" class="btn btn-outline btn-sm w-full md:w-fit" aria-label="${esc(t('delete'))}" title="${esc(t('delete'))}">${svgIcon('trash', 'w-6 h-6')}</button>
+  </form>`;
+  }
+  return `<form method="post" action="/submissions/${esc(card.id)}/archive" class="inline-flex">
+    <button type="submit" class="btn btn-outline btn-sm w-full md:w-fit" aria-label="${esc(t('archive'))}" title="${esc(t('archive'))}">${svgIcon('archive', 'w-6 h-6')}</button>
+  </form>`;
 }
 
 function submissionCard(card: SubmissionCardView, origin: string): string {
@@ -289,7 +359,6 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
   const latest = submitters
     .filter((s) => s.completedAt)
     .sort((a, b) => (a.completedAt! < b.completedAt! ? 1 : -1))[0];
-  const firstPending = submitters.find((s) => s.status !== 'completed');
 
   const templateBlock = `<a href="/templates/${esc(card.templateId)}/edit" class="px-5 lg:pr-3 py-3 lg:pb-4 group lg:rounded-l-2xl lg:rounded-tr-none rounded-t-2xl flex lg:flex-col justify-between lg:w-52 w-full flex-shrink-0 bg-base-300/60 space-x-2 lg:space-x-0">
   <div>
@@ -310,7 +379,9 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
     const submitter = submitters[0]!;
     const action = submitter.completedAt
       ? `<div class="flex-1 min-w-0 md:flex-none"><div class="w-full md:w-fit">${downloadLinkButton(`/api/submissions/${card.id}/document`)}</div></div>`
-      : `<div class="flex-1 min-w-0 md:flex-none">${copyLinkButton(`${origin}/sign/${submitter.token}`)}</div>`;
+      : card.archivedAt
+        ? ''
+        : `<div class="flex-1 min-w-0 md:flex-none">${copyLinkButton(`${origin}/sign/${submitter.token}`)}</div>`;
     return `<div class="bg-base-200 rounded-2xl flex flex-col lg:flex-row">
   ${templateBlock}
   <div class="w-full min-w-0 flex flex-col md:flex-row space-y-4 md:space-y-0 md:justify-between px-5 md:px-6 pb-5 md:items-center pt-5 relative cursor-pointer">
@@ -331,6 +402,7 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
       <div class="flex-1 min-w-0 md:flex-none z-[1]">
         <a href="/submissions/${esc(card.id)}" class="btn btn-outline btn-sm max-sm:text-[13px] w-full md:w-24">${esc(t('view'))}</a>
       </div>
+      <div class="flex space-x-1 items-center z-[1]">${archiveSubmissionButton(card)}</div>
     </div>
     <a href="/submissions/${esc(card.id)}" class="top-0 bottom-0 left-0 right-0 absolute" aria-label="${esc(card.name)}"></a>
   </div>
@@ -345,6 +417,7 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
       !isCompleted
         ? `<a href="/submissions/${esc(card.id)}" class="z-[1] tooltip tooltip-no-touch flex shrink-0" data-tip="${esc(dateOrDash(submitter.completedAt ?? submitter.openedAt ?? card.createdAt))}">
       <span class="badge max-md:w-6 max-md:h-6 max-md:p-0 md:w-24 ${submitterBadgeClass(submitter.status)} bg-opacity-50 uppercase text-xs font-semibold">
+        ${svgIcon(submitter.status === 'completed' ? 'circle_check' : 'clock', 'w-4 h-4 md:hidden')}
         <span class="hidden md:inline">${esc(submitterStatusLabel(submitter.status))}</span>
       </span>
     </a>`
@@ -378,6 +451,7 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
       <div class="flex-1 min-w-0 md:flex-none z-[1]">
         <a href="/submissions/${esc(card.id)}" class="btn btn-outline btn-sm max-sm:text-[13px] w-full md:w-24">${esc(t('view'))}</a>
       </div>
+      <div class="flex space-x-1 items-center z-[1]">${archiveSubmissionButton(card)}</div>
     </div>
     <a href="/submissions/${esc(card.id)}" class="top-0 bottom-0 left-0 right-0 absolute" aria-label="${esc(card.name)}"></a>
   </div>
@@ -388,21 +462,36 @@ export function submissionsListBody(input: {
   submissions: SubmissionCardView[];
   statusFilter: string;
   origin: string;
+  q?: string;
+  counts?: { all: number; pending: number; completed: number };
+  archived?: boolean;
 }): string {
-  const tabs: Array<{ key: string; label: string; icon: string }> = [
-    { key: '', label: t('all'), icon: 'list' },
-    { key: 'pending', label: t('pending'), icon: 'clock' },
-    { key: 'completed', label: t('completed'), icon: 'circle_check' },
+  const tabs: Array<{ key: string; label: string; icon: string; count?: number }> = [
+    { key: '', label: t('all'), icon: 'list', count: input.counts?.all },
+    { key: 'pending', label: t('pending'), icon: 'clock', count: input.counts?.pending },
+    { key: 'completed', label: t('completed'), icon: 'circle_check', count: input.counts?.completed },
   ];
+  const tabHref = (key: string) => {
+    const params = new URLSearchParams();
+    if (input.archived) params.set('archived', '1');
+    if (key) params.set('status', key);
+    if (input.q) params.set('q', input.q);
+    const qs = params.toString();
+    return `/submissions${qs ? `?${qs}` : ''}`;
+  };
   const tabsHtml = `<div class="flex items-center flex-col md:flex-row md:flex-wrap gap-2 mb-4">
-  <div class="flex md:items-end gap-2 md:w-fit">
+  <div class="flex items-center gap-2 w-full md:items-end md:w-fit">
     ${tabs
       .map(
-        (tab) => `<a href="/submissions${tab.key ? `?status=${tab.key}` : ''}" class="${input.statusFilter === tab.key ? 'border-neutral-700' : 'border-neutral-300'} flex h-10 px-2 py-1 text-lg items-center justify-between border text-center text-neutral font-semibold rounded-xl w-full md:w-48 hover:border-neutral-600">
-      <div class="flex items-center space-x-1">${svgIcon(tab.icon, 'w-5 h-5')}<span class="font-normal">${esc(tab.label)}</span></div>
+        (tab) => `<a href="${esc(tabHref(tab.key))}" class="${input.statusFilter === tab.key ? 'border-neutral-700' : 'border-neutral-300'} flex h-10 px-2 py-1 text-sm md:text-lg items-center justify-center md:justify-between gap-1 border text-center text-neutral font-semibold rounded-xl flex-1 min-w-0 md:flex-none md:w-48 hover:border-neutral-700">
+      <div class="flex items-center space-x-1 min-w-0"><span class="hidden md:inline-flex">${svgIcon(tab.icon, 'w-5 h-5 flex-shrink-0')}</span><span class="font-normal truncate">${esc(tab.label)}</span></div>
+      <div class="badge badge-neutral badge-outline font-medium ml-1 flex-shrink-0">${esc(tab.count ?? 0)}</div>
     </a>`,
       )
       .join('')}
+  </div>
+  <div class="flex items-center md:items-end gap-2 w-full md:w-fit">
+    ${searchInput({ action: '/submissions', q: input.q ?? '', hidden: input.archived ? { archived: '1' } : {} })}
   </div>
 </div>`;
 
@@ -410,17 +499,22 @@ export function submissionsListBody(input: {
   return `<div class="group/header flex justify-between items-center w-full mb-4">
   <div class="flex items-center flex-grow min-w-0">
     <div class="mr-2">${viewToggle('submissions')}</div>
-    <h1 class="text-2xl truncate md:text-3xl sm:text-4xl font-bold md:block">${esc(t('submissions'))}</h1>
+    <h1 class="text-2xl truncate md:text-3xl sm:text-4xl font-bold md:block">${input.archived ? esc(t('archived_submissions')) : esc(t('submissions'))}</h1>
   </div>
   <div class="flex space-x-2 items-center">${uploadFormHeader()}</div>
 </div>
 ${tabsHtml}
 ${
+    input.archived
+      ? `<div class="mb-4"><a href="/submissions" class="flex items-center space-x-0.5 font-medium">${svgIcon('arrow_left', 'w-4 h-4 stroke-2')}<span>${esc(t('back'))}</span></a></div>`
+      : ''
+  }
+${
     input.submissions.length > 0
       ? `<div class="space-y-4">${cards}</div>`
       : `<div class="text-center"><div class="mt-16 text-3xl font-semibold">${
-          input.statusFilter ? esc(t('submissions_not_found')) : esc(t('no_submissions_yet'))
-        }</div></div>${!input.statusFilter ? `<p class="text-center mt-3 opacity-70">Upload a document template and send it to a signer to create a submission.</p>` : ''}`
+          input.q || input.statusFilter || input.archived ? esc(t('submissions_not_found')) : esc(t('no_submissions_yet'))
+        }</div></div>${!input.statusFilter && !input.q && !input.archived ? `<p class="text-center mt-3 opacity-70">Upload a document template and send it to a signer to create a submission.</p>` : ''}`
   }`;
 }
 
@@ -428,9 +522,8 @@ ${
 /* Submissions (send) page                                             */
 /* ------------------------------------------------------------------ */
 
-export function sendSubmissionBody(input: { template: TemplateDetail }): string {
-  const roles = input.template.submitters;
-  const roleRows = roles
+function partyRows(roles: TemplateDetail['submitters'], fieldPrefix: string, idPrefix: string): string {
+  return roles
     .map(
       (role, index) => `<div class="border border-base-300 rounded-2xl p-4 space-y-3">
   <div class="flex items-center space-x-2">
@@ -438,22 +531,71 @@ export function sendSubmissionBody(input: { template: TemplateDetail }): string 
     <span class="text-lg font-medium" dir="auto">${esc(role.role || `Signer ${index + 1}`)}</span>
   </div>
   <div class="form-control">
-    <label for="signer_name_${index}" class="label">${esc(t('name'))}</label>
-    <input required type="text" name="signers[${index}][name]" id="signer_name_${index}" autocomplete="off" class="base-input" placeholder="${esc(role.role || 'Signer')}">
+    <label for="${idPrefix}signer_name_${index}" class="label">${esc(t('name'))}</label>
+    <input required type="text" name="${fieldPrefix}signers[${index}][name]" id="${idPrefix}signer_name_${index}" autocomplete="off" class="base-input" placeholder="${esc(role.role || 'Signer')}">
   </div>
   <div class="form-control">
-    <label for="signer_email_${index}" class="label">${esc(t('email'))}</label>
-    <input type="email" name="signers[${index}][email]" id="signer_email_${index}" autocomplete="off" class="base-input" placeholder="name@example.com">
+    <label for="${idPrefix}signer_email_${index}" class="label">${esc(t('email'))}</label>
+    <input type="email" name="${fieldPrefix}signers[${index}][email]" id="${idPrefix}signer_email_${index}" autocomplete="off" class="base-input" placeholder="name@example.com">
   </div>
 </div>`,
     )
     .join('\n');
+}
+
+export function sendSubmissionBody(input: {
+  template: TemplateDetail;
+  preferences?: TemplatePreferences;
+  values?: { message?: string; subject?: string; signingOrder?: string };
+}): string {
+  const roles = input.template.submitters;
+  const prefs = input.preferences ?? input.template.preferences ?? {};
+  const order = input.values?.signingOrder ?? prefs.signingOrder ?? 'any';
+  const roleRows = partyRows(roles, '', '');
+  const extraTemplate = partyRows(roles, 'extra[__GROUP__]', 'extra___GROUP___').replaceAll('__GROUP__', '__GROUP__');
 
   return `<div class="max-w-2xl mx-auto px-2">
   <h1 class="text-4xl font-bold text-center mt-8 mb-2">${esc(t('add_new_recipients'))}</h1>
   <p class="text-center opacity-70 mb-8">${esc(input.template.name)}</p>
-  <form method="post" action="/templates/${esc(input.template.id)}/submissions" class="space-y-6">
-    <div class="space-y-4">${roleRows}</div>
+  <form method="post" action="/templates/${esc(input.template.id)}/submissions" class="space-y-6" data-submission-form>
+    <div class="space-y-4" data-submission-group>
+      ${roleRows}
+    </div>
+    <div id="extra_submission_groups" class="space-y-4"></div>
+    <template id="submission_group_template">
+      <div class="space-y-4 border-t border-base-300 pt-4">
+        <div class="flex items-center justify-between">
+          <span class="text-lg font-semibold">${esc(t('add_new_recipients'))} #__GROUP_PLUS_ONE__</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-remove-submission-group>${esc(t('remove'))}</button>
+        </div>
+        ${extraTemplate}
+      </div>
+    </template>
+    <div class="flex flex-col md:flex-row gap-2">
+      <button type="button" class="white-button !border justify-center" data-add-submission-group>${svgIcon('plus', 'w-5 h-5')}<span>${esc(t('add_new'))}</span></button>
+    </div>
+    <div class="form-control">
+      <label for="signing_order" class="label">${esc(t('preserve_order'))}</label>
+      <select name="signing_order" id="signing_order" class="base-select">
+        <option value="any" ${order !== 'preserved' ? 'selected' : ''}>${esc(t('none'))}</option>
+        <option value="preserved" ${order === 'preserved' ? 'selected' : ''}>${esc(t('preserve_order'))}</option>
+      </select>
+      <p class="text-sm opacity-70 mt-1">${esc(t('when_checked_notifications_will_be_sent_to_the_second_party_once_the_form_is_completed_by_the_previous_party_uncheck_this_option_to_send_notifications_to_all_parties_simultaneously_right_away'))}</p>
+    </div>
+    <div class="collapse collapse-arrow border border-base-300">
+      <input type="checkbox">
+      <div class="collapse-title text-lg font-medium">${esc(t('edit_message'))}</div>
+      <div class="collapse-content space-y-3">
+        <div class="form-control">
+          <label for="send_subject" class="label">${esc(t('subject'))}</label>
+          <input type="text" name="subject" id="send_subject" value="${esc(input.values?.subject ?? '')}" class="base-input" placeholder="${esc(`Please sign: ${input.template.name}`)}">
+        </div>
+        <div class="form-control">
+          <label for="send_message" class="label">${esc(t('body'))}</label>
+          <textarea name="message" id="send_message" rows="4" class="base-input" placeholder="${esc(prefs.message ?? '')}">${esc(input.values?.message ?? '')}</textarea>
+        </div>
+      </div>
+    </div>
     <div class="form-control">
       <button type="submit" class="base-button">${esc(t('send'))}</button>
     </div>
@@ -469,6 +611,10 @@ function fieldValueText(field: TemplateField, value: FieldValue | undefined): st
   if (!value) return '';
   if (field.type === 'checkbox') return value.checked ? '✓' : '';
   if (field.type === 'signature' || field.type === 'initials') return '';
+  if (field.type === 'multiple') return (value.selections ?? []).join(', ');
+  if (field.type === 'image' || field.type === 'stamp' || field.type === 'file') {
+    return (value.attachments ?? []).map((item) => item.filename).join(', ');
+  }
   return value.text ?? '';
 }
 
@@ -476,10 +622,23 @@ function hasFieldValue(field: TemplateField, value: FieldValue | undefined): boo
   if (!value) return false;
   if (field.type === 'signature' || field.type === 'initials') return Boolean(value.imageDataUrl);
   if (field.type === 'checkbox') return value.checked === true;
+  if (field.type === 'multiple') return (value.selections ?? []).length > 0;
+  if (field.type === 'image' || field.type === 'stamp' || field.type === 'file') {
+    return (value.attachments ?? []).length > 0;
+  }
   return Boolean(value.text && value.text.trim());
 }
 
-function fieldValueCard(field: TemplateField, value: FieldValue | undefined): string {
+function attachmentUrl(attachmentId: string, submitterTokenByAttachment: Map<string, string>): string | null {
+  const token = submitterTokenByAttachment.get(attachmentId);
+  return token ? `/api/sign/${encodeURIComponent(token)}/attachments/${encodeURIComponent(attachmentId)}` : null;
+}
+
+function fieldValueCard(
+  field: TemplateField,
+  value: FieldValue | undefined,
+  submitterTokenByAttachment: Map<string, string>,
+): string {
   if (!hasFieldValue(field, value)) return '';
   const label = esc(field.name || field.type);
   if (field.type === 'signature' || field.type === 'initials') {
@@ -498,6 +657,28 @@ function fieldValueCard(field: TemplateField, value: FieldValue | undefined): st
   <div dir="auto">${svgIcon('check', 'w-6 h-6')}</div>
 </div>`;
   }
+  if (field.type === 'image' || field.type === 'stamp') {
+    const item = value?.attachments?.[0];
+    const url = item ? attachmentUrl(item.id, submitterTokenByAttachment) : null;
+    return `<div class="pt-2.5 border-b border-base-300">
+  <div class="text-xs font-medium uppercase mb-0.5" dir="auto">${label}</div>
+  <div dir="auto">${url ? `<img class="object-contain mx-auto max-h-32" src="${esc(url)}" alt="${esc(item?.filename ?? label)}">` : `<div class="whitespace-pre-wrap">${esc(fieldValueText(field, value))}</div>`}</div>
+</div>`;
+  }
+  if (field.type === 'file') {
+    const links = (value?.attachments ?? [])
+      .map((item) => {
+        const url = attachmentUrl(item.id, submitterTokenByAttachment);
+        return url
+          ? `<a class="link" target="_blank" href="${esc(url)}">${esc(item.filename)}</a>`
+          : `<span>${esc(item.filename)}</span>`;
+      })
+      .join('<br>');
+    return `<div class="pt-2.5 border-b border-base-300">
+  <div class="text-xs font-medium uppercase mb-0.5" dir="auto">${label}</div>
+  <div dir="auto">${links}</div>
+</div>`;
+  }
   return `<div class="pt-2.5 border-b border-base-300">
   <div class="text-xs font-medium uppercase mb-0.5" dir="auto">${label}</div>
   <div dir="auto"><div class="whitespace-pre-wrap">${esc(fieldValueText(field, value))}</div></div>
@@ -507,6 +688,7 @@ function fieldValueCard(field: TemplateField, value: FieldValue | undefined): st
 function pageOverlay(
   fields: TemplateField[],
   valuesByField: Map<string, FieldValue>,
+  submitterTokenByAttachment: Map<string, string>,
   documentId: string,
   pageIndex: number,
 ): string {
@@ -517,16 +699,42 @@ function pageOverlay(
       return field.areas
         .filter((area) => area.documentId === documentId && area.page === pageIndex)
         .map((area) => {
-        const position = `width: ${area.w * 100}%; height: ${area.h * 100}%; left: ${area.x * 100}%; top: ${area.y * 100}%;`;
-        if (field.type === 'signature' || field.type === 'initials') {
-          return `<div class="absolute overflow-visible" style="${position}"><img class="w-full h-full object-contain" src="${esc(value?.imageDataUrl)}" alt=""></div>`;
-        }
-        if (field.type === 'checkbox') {
-          return `<div class="absolute overflow-visible" style="${position}"><div class="flex h-full w-full items-center justify-center">${svgIcon('check', 'w-full h-full')}</div></div>`;
-        }
-        const text = field.type === 'date' ? (value?.text ?? '') : (value?.text ?? '');
-        return `<div class="absolute overflow-hidden" style="${position}"><div class="flex h-full w-full items-center px-1"><span class="w-full truncate text-sm">${esc(text)}</span></div></div>`;
-      });
+          const position = `width: ${area.w * 100}%; height: ${area.h * 100}%; left: ${area.x * 100}%; top: ${area.y * 100}%;`;
+          if (field.type === 'signature' || field.type === 'initials') {
+            return `<div class="absolute overflow-visible" style="${position}"><img class="w-full h-full object-contain" src="${esc(value?.imageDataUrl)}" alt=""></div>`;
+          }
+          if (field.type === 'checkbox') {
+            return `<div class="absolute overflow-visible" style="${position}"><div class="flex h-full w-full items-center justify-center">${svgIcon('check', 'w-full h-full')}</div></div>`;
+          }
+          if (field.type === 'multiple' || field.type === 'radio') {
+            const options = field.options ?? [];
+            const selected = (option: (typeof options)[number], index: number) => {
+              const name = option.value || `Option ${index + 1}`;
+              return field.type === 'multiple'
+                ? (value?.selections ?? []).includes(name)
+                : value?.text === name;
+            };
+            let showCheck = false;
+            if (area.optionUuid) {
+              const index = options.findIndex((option) => option.uuid === area.optionUuid);
+              if (index >= 0 && selected(options[index]!, index)) showCheck = true;
+            } else if (field.type === 'multiple' && (value?.selections ?? []).length > 0) {
+              return `<div class="absolute overflow-hidden" style="${position}"><div class="flex h-full w-full items-center px-1"><span class="w-full truncate text-sm">${esc((value?.selections ?? []).join(', '))}</span></div></div>`;
+            } else if (field.type === 'radio' && value?.text) {
+              return `<div class="absolute overflow-hidden" style="${position}"><div class="flex h-full w-full items-center px-1"><span class="w-full truncate text-sm">${esc(value.text)}</span></div></div>`;
+            }
+            return showCheck
+              ? `<div class="absolute overflow-visible" style="${position}"><div class="flex h-full w-full items-center justify-center">${svgIcon('check', 'w-full h-full')}</div></div>`
+              : '';
+          }
+          if (field.type === 'image' || field.type === 'stamp') {
+            const item = value?.attachments?.[0];
+            const url = item ? attachmentUrl(item.id, submitterTokenByAttachment) : null;
+            return `<div class="absolute overflow-visible" style="${position}">${url ? `<img class="w-full h-full object-contain" src="${esc(url)}" alt="">` : ''}</div>`;
+          }
+          const text = value?.text ?? '';
+          return `<div class="absolute overflow-hidden" style="${position}"><div class="flex h-full w-full items-center px-1"><span class="w-full truncate text-sm">${esc(text)}</span></div></div>`;
+        });
     })
     .join('');
 }
@@ -534,12 +742,16 @@ function pageOverlay(
 export function submissionDetailBody(input: { detail: SubmissionDetail; origin: string }): string {
   const { detail, origin } = input;
   const pagesHtml: string[] = [];
-  const docIndex = new Map(detail.documents.map((doc) => [doc.id, doc]));
 
-  // Values across all submitters keyed by field id (matches upstream merging of submitter values).
   const valuesByField = new Map<string, FieldValue>();
+  const submitterTokenByAttachment = new Map<string, string>();
   for (const submitter of detail.submitters) {
-    for (const [fieldId, value] of Object.entries(submitter.values)) valuesByField.set(fieldId, value);
+    for (const [fieldId, value] of Object.entries(submitter.values)) {
+      valuesByField.set(fieldId, value);
+      for (const attachment of value.attachments ?? []) {
+        submitterTokenByAttachment.set(attachment.id, submitter.token);
+      }
+    }
   }
 
   const fieldsByPage = new Map<string, TemplateField[]>();
@@ -558,7 +770,7 @@ export function submissionDetailBody(input: { detail: SubmissionDetail; origin: 
     for (let index = 0; index < pageCount; index++) {
       docPages.push(`<page-container id="page-${esc(doc.id)}-${index}" data-pdf-page class="block relative mb-4" style="container-type: size; aspect-ratio: 612 / 792">
   <img loading="lazy" class="w-full h-full rounded" alt="${esc(doc.name)} - ${esc(t('page'))} ${index + 1}">
-  <div class="top-0 bottom-0 left-0 right-0 absolute">${pageOverlay(fieldsByPage.get(`${doc.id}:${index}`) ?? [], valuesByField, doc.id, index)}</div>
+  <div class="top-0 bottom-0 left-0 right-0 absolute">${pageOverlay(fieldsByPage.get(`${doc.id}:${index}`) ?? [], valuesByField, submitterTokenByAttachment, doc.id, index)}</div>
 </page-container>`);
     }
     pagesHtml.push(`<div id="document-${esc(doc.id)}" data-document-pdf-url="/api/templates/${esc(detail.templateId)}/documents/${esc(doc.id)}/file">${docPages.join('\n')}</div>`);
@@ -568,7 +780,7 @@ export function submissionDetailBody(input: { detail: SubmissionDetail; origin: 
     .map((submitter, index) => {
       const roleFields = detail.fields.filter((field) => field.submitterId === submitter.templateSubmitterId);
       const valuesCards = roleFields
-        .map((field) => fieldValueCard(field, submitter.values[field.id]))
+        .map((field) => fieldValueCard(field, submitter.values[field.id], submitterTokenByAttachment))
         .join('');
       const pending = submitter.status !== 'completed';
       const signLink = `${origin}/sign/${submitter.token}`;
@@ -594,12 +806,18 @@ export function submissionDetailBody(input: { detail: SubmissionDetail; origin: 
       pending
         ? `<div class="mt-2 mb-1">
       <button type="button" data-copy-value="${esc(signLink)}" data-copied-text="${esc(t('copied'))}" class="btn btn-sm btn-primary w-full">
-        <span class="flex items-center justify-center space-x-1">${svgIcon('copy', 'w-4 h-4')}<span>${esc(t('copy_link'))}</span></span>
+        <span class="flex items-center justify-center space-x-1">${svgIcon('copy', 'w-4 h-4')}<span data-copy-label>${esc(t('copy_link'))}</span></span>
       </button>
     </div>
     <div class="mt-2 mb-1">
       <a class="btn btn-sm btn-primary w-full" target="_blank" href="/sign/${esc(submitter.token)}">${esc(t('sign_in_person'))}</a>
-    </div>`
+    </div>${
+            submitter.email
+              ? `<form method="post" action="/submissions/${esc(detail.id)}/submitters/${esc(submitter.id)}/resend" class="mt-2 mb-1">
+      <button type="submit" class="btn btn-sm btn-outline w-full">${esc(t('re_send_email'))}</button>
+    </form>`
+              : ''
+          }`
         : ''
     }
   </div>
@@ -615,7 +833,7 @@ export function submissionDetailBody(input: { detail: SubmissionDetail; origin: 
 </a>`
     : firstPending
       ? `<button type="button" data-copy-value="${esc(`${origin}/sign/${firstPending.token}`)}" data-copied-text="${esc(t('copied'))}" class="base-button" aria-label="${esc(t('copy_link'))}">
-  <span class="flex items-center justify-center space-x-2">${svgIcon('copy', 'w-6 h-6')}<span class="hidden md:inline">${esc(t('copy_link'))}</span></span>
+  <span class="flex items-center justify-center space-x-2">${svgIcon('copy', 'w-6 h-6')}<span class="hidden md:inline" data-copy-label>${esc(t('copy_link'))}</span></span>
 </button>`
       : '';
 
@@ -667,13 +885,17 @@ export interface SignerShellInput {
   submitterName: string;
   submitterEmail: string | null;
   fields: unknown[];
-  values: Record<string, string | boolean>;
+  values: Record<string, unknown>;
   attachments: Array<{ uuid: string; url: string; filename: string; content_type: string; created_at: string }>;
   schema: Array<{ attachment_uuid: string; name: string }>;
   documents: DocumentMeta[];
+  documentUrlBase?: string;
+  completedRedirectUrl?: string;
+  dryRun?: boolean;
 }
 
 export function signerBody(input: SignerShellInput): string {
+  const documentUrlBase = input.documentUrlBase ?? `/api/sign/${input.token}/documents`;
   const docsHtml = input.documents
     .map((doc) => {
       const pages = Array.from({ length: Math.max(doc.pageCount, 1) }, (_, index) => {
@@ -684,7 +906,7 @@ export function signerBody(input: SignerShellInput): string {
   <div id="page-${esc(doc.id)}-${index}" class="top-0 bottom-0 left-0 right-0 absolute"></div>
 </page-container>`;
       });
-      return `<div id="document-${esc(doc.id)}" data-document-pdf-url="/api/sign/${esc(input.token)}/documents/${esc(doc.id)}">
+      return `<div id="document-${esc(doc.id)}" data-document-pdf-url="${esc(documentUrlBase)}/${esc(doc.id)}">
   <div class="sr_only_content"></div>
   ${pages.join('\n')}
 </div>`;
@@ -719,7 +941,7 @@ export function signerBody(input: SignerShellInput): string {
         data-with-signature-id="false"
         data-with-field-labels="true"
         data-with-confetti="false"
-        data-completed-redirect-url="/sign/${esc(input.token)}/completed"
+        data-completed-redirect-url="${esc(input.completedRedirectUrl ?? `/sign/${input.token}/completed`)}"
         data-completed-message="{}"
         data-completed-button="{}"
         data-go-to-last="false"
@@ -732,7 +954,7 @@ export function signerBody(input: SignerShellInput): string {
         data-values="${jsonAttr(input.values)}"
         data-with-typed-signature="true"
         data-remember-signature="false"
-        data-dry-run="false"
+        data-dry-run="${input.dryRun ? 'true' : 'false'}"
         data-expand="null"
         data-scroll-padding="-110px"
         data-language="en"
@@ -740,6 +962,26 @@ export function signerBody(input: SignerShellInput): string {
     </div>
   </div>
 </div>`;
+}
+
+export function awaitingBody(input: { submissionName: string }): string {
+  return `<div class="max-w-md mx-auto px-2 mt-12 mb-4">
+  <div class="space-y-6 mx-auto">
+    <div class="space-y-6">
+      <div class="flex items-center justify-center">${docusealBanner()}</div>
+      <div class="flex items-center bg-base-200 rounded-xl p-4 mb-4">
+        <div class="flex items-center">
+          <div class="mr-3">${svgIcon('writing_sign', 'w-10 h-10')}</div>
+          <div dir="auto">
+            <p class="text-lg font-bold mb-1">${esc(input.submissionName)}</p>
+            <p class="text-sm">${esc(t('awaiting_completion_by_the_other_party'))}</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+${poweredBy('/start')}`;
 }
 
 export function completedBody(input: {
@@ -794,6 +1036,389 @@ export function simpleMessageBody(title: string, message: string): string {
   return `<div class="max-w-xl mx-auto text-center px-2 mt-16">
   <h1 class="text-3xl font-bold mb-4">${esc(title)}</h1>
   <p class="opacity-70">${esc(message)}</p>
+</div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Template preferences & preview                                      */
+/* ------------------------------------------------------------------ */
+
+export function templatePreferencesBody(input: {
+  template: TemplateDetail;
+  prefs: TemplatePreferences;
+  origin: string;
+}): string {
+  const p = input.prefs;
+  return `<div class="max-w-xl mx-auto px-2">
+  <div class="mb-4"><a href="/templates/${esc(input.template.id)}/edit" class="flex items-center space-x-0.5 font-medium">${svgIcon('arrow_left', 'w-4 h-4 stroke-2')}<span>${esc(t('back'))}</span></a></div>
+  <h1 class="text-3xl md:text-4xl font-bold mb-4">${esc(t('preferences'))}</h1>
+  <p class="opacity-70 mb-6">${esc(input.template.name)}</p>
+  <form method="post" action="/templates/${esc(input.template.id)}/preferences" class="space-y-4">
+    <div class="form-control">
+      <label for="signing_order" class="label">${esc(t('preserve_order'))}</label>
+      <select name="signing_order" id="signing_order" class="base-select">
+        <option value="any" ${p.signingOrder !== 'preserved' ? 'selected' : ''}>${esc(t('none'))}</option>
+        <option value="preserved" ${p.signingOrder === 'preserved' ? 'selected' : ''}>${esc(t('preserve_order'))}</option>
+      </select>
+      <p class="text-sm opacity-70 mt-1">${esc(t('when_checked_notifications_will_be_sent_to_the_second_party_once_the_form_is_completed_by_the_previous_party_uncheck_this_option_to_send_notifications_to_all_parties_simultaneously_right_away'))}</p>
+    </div>
+    <div class="form-control">
+      <label for="pref_subject" class="label">${esc(t('email_subject'))}</label>
+      <input type="text" name="subject" id="pref_subject" value="${esc(p.subject ?? '')}" class="base-input" placeholder="${esc(`Please sign: ${input.template.name}`)}">
+    </div>
+    <div class="form-control">
+      <label for="pref_message" class="label">${esc(t('email_body'))}</label>
+      <textarea name="message" id="pref_message" rows="4" class="base-input">${esc(p.message ?? '')}</textarea>
+    </div>
+    <div class="form-control">
+      <label for="pref_completed_message" class="label">${esc(t('completion_message'))}</label>
+      <textarea name="completed_message" id="pref_completed_message" rows="3" class="base-input">${esc(p.completedMessage ?? '')}</textarea>
+    </div>
+    <div class="form-control">
+      <label for="pref_expire_days" class="label">${esc(t('default_expiration'))}</label>
+      <select name="expire_days" id="pref_expire_days" class="base-select">
+        <option value="" ${!p.expireDays ? 'selected' : ''}>${esc(t('none'))}</option>
+        <option value="1" ${p.expireDays === 1 ? 'selected' : ''}>${esc(t('one_day'))}</option>
+        <option value="3" ${p.expireDays === 3 ? 'selected' : ''}>${esc(t('three_days'))}</option>
+        <option value="7" ${p.expireDays === 7 ? 'selected' : ''}>${esc(t('seven_days'))}</option>
+        <option value="14" ${p.expireDays === 14 ? 'selected' : ''}>${esc(t('two_weeks'))}</option>
+        <option value="30" ${p.expireDays === 30 ? 'selected' : ''}>${esc(t('one_month'))}</option>
+      </select>
+    </div>
+    <div class="form-control pt-2">
+      <button type="submit" class="base-button">${esc(t('save'))}</button>
+    </div>
+  </form>
+  <div class="mt-8 space-y-2">
+    <label for="template_id" class="text-sm font-semibold">${esc(t('template_id'))}</label>
+    <div class="flex gap-2">
+      <input id="template_id" type="text" value="${esc(input.template.id)}" class="base-input w-full" readonly>
+      <button type="button" class="base-button" data-copy-value="${esc(input.template.id)}" data-copied-text="${esc(t('copied'))}">
+        <span class="flex items-center justify-center space-x-2">${svgIcon('copy', 'w-6 h-6')}<span class="hidden md:inline" data-copy-label>${esc(t('copy'))}</span></span>
+      </button>
+    </div>
+  </div>
+</div>`;
+}
+
+export function templatePreviewBody(input: {
+  templateId: string;
+  templateName: string;
+  submitters: Array<{ uuid: string; name: string }>;
+  selectedUuid: string;
+  signerHtml: string;
+}): string {
+  const options = input.submitters
+    .map(
+      (submitter) =>
+        `<option value="${esc(submitter.uuid)}" ${submitter.uuid === input.selectedUuid ? 'selected' : ''}>${esc(submitter.name)}</option>`,
+    )
+    .join('');
+  return `<div class="sticky top-0 z-50 bg-base-100 py-2 px-2 flex items-center" style="margin: 0px -8px -16px -8px">
+  <div class="text-xl md:text-3xl font-semibold focus:text-clip" style="width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(input.templateName)}</div>
+  <div class="flex items-center" style="margin-left: 20px; flex-shrink: 0">
+    ${
+      input.submitters.length > 1
+        ? `<form action="/templates/${esc(input.templateId)}/form" method="get" class="mr-3">
+      <select name="uuid" class="select base-input text-center font-normal" style="width: 180px; flex-shrink: 0;" data-autosubmit-select>${options}</select>
+    </form>`
+        : ''
+    }
+    <a href="/templates/${esc(input.templateId)}/edit" class="base-button" style="flex-shrink: 0; padding: 0px 24px;">${esc(t('exit_preview'))}</a>
+  </div>
+</div>
+${input.signerHtml}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Settings pages                                                      */
+/* ------------------------------------------------------------------ */
+
+export function settingsNav(active: string): string {
+  const item = (href: string, label: string, key: string) =>
+    `<li><a href="${href}" class="${active === key ? 'active text-base hover:bg-base-300 font-semibold' : 'text-base hover:bg-base-300'}">${esc(label)}</a></li>`;
+  return `<div class="w-full md:w-52 flex-none mb-4 md:mb-0">
+  <div class="md:hidden w-full">
+    <a href="/settings/profile" class="flex items-center space-x-0.5 font-medium">${svgIcon('arrow_left', 'w-4 h-4 stroke-2')}<span>${esc(t('settings'))}</span></a>
+  </div>
+  <div id="account_settings_menu" class="hidden md:block">
+    <ul class="menu px-0">
+      <li class="menu-title py-0 !bg-transparent"><span class="!bg-transparent">${esc(t('settings'))}</span></li>
+      <li></li>
+      ${item('/settings/profile', t('profile'), 'profile')}
+      ${item('/settings/api', 'API', 'api')}
+      ${item('/settings/webhooks', 'Webhooks', 'webhooks')}
+      ${item('/settings/users', t('users'), 'users')}
+    </ul>
+  </div>
+</div>`;
+}
+
+export function settingsProfileBody(input: {
+  user: AuthUser;
+  firstName: string;
+  flash?: 'profile' | 'password' | null;
+}): string {
+  const nameParts = input.user.name.trim().split(/\s+/);
+  const first = input.firstName || nameParts[0] || '';
+  const last = nameParts.slice(1).join(' ');
+  return `<div class="flex flex-wrap space-y-4 md:flex-nowrap md:space-y-0">
+  ${settingsNav('profile')}
+  <div class="flex-grow max-w-xl mx-auto">
+    <h1 class="text-3xl md:text-4xl font-bold mb-4">${esc(t('profile'))}</h1>
+    ${
+      input.flash === 'profile'
+        ? `<div class="alert mb-4"><span>${esc(t('contact_information_has_been_update'))}</span></div>`
+        : input.flash === 'password'
+          ? `<div class="alert mb-4"><span>${esc(t('password_has_been_changed'))}</span></div>`
+          : ''
+    }
+    <form method="post" action="/settings/profile" autocomplete="off" class="space-y-4">
+      <div class="grid md:grid-cols-2 gap-4">
+        <div class="form-control">
+          <label for="user_first_name" class="label">${esc(t('first_name'))}</label>
+          <input type="text" name="first_name" id="user_first_name" required value="${esc(first)}" class="base-input" dir="auto">
+        </div>
+        <div class="form-control">
+          <label for="user_last_name" class="label">${esc(t('last_name'))}</label>
+          <input type="text" name="last_name" id="user_last_name" value="${esc(last)}" class="base-input" dir="auto">
+        </div>
+      </div>
+      <div class="form-control">
+        <label for="user_email" class="label">${esc(t('email'))}</label>
+        <input type="email" name="email" id="user_email" autocomplete="off" value="${esc(input.user.email)}" class="base-input">
+      </div>
+      <div class="form-control pt-2">
+        <button type="submit" class="base-button">${esc(t('update'))}</button>
+      </div>
+    </form>
+    <p class="text-2xl font-bold mt-8 mb-4">${esc(t('change_password'))}</p>
+    <form method="post" action="/settings/profile/password" autocomplete="off" class="space-y-3">
+      <div class="form-control">
+        <label for="new_password" class="label">${esc(t('new_password'))}</label>
+        <input type="password" name="new_password" id="new_password" autocomplete="new-password" required minlength="8" class="base-input">
+      </div>
+      <div class="form-control">
+        <label for="confirm_password" class="label">${esc(t('confirm_password'))}</label>
+        <input type="password" name="password_confirmation" id="confirm_password" autocomplete="new-password" required class="base-input">
+      </div>
+      <div class="form-control">
+        <label for="current_password" class="label">${esc(t('current_password'))}</label>
+        <input type="password" name="current_password" id="current_password" autocomplete="current-password" required class="base-input">
+      </div>
+      <div class="form-control pt-2">
+        <button type="submit" class="base-button">${esc(t('update'))}</button>
+      </div>
+    </form>
+  </div>
+  <div class="w-0 lg:w-52"></div>
+</div>`;
+}
+
+export function settingsApiBody(input: {
+  user: AuthUser;
+  tokenPrefix: string | null;
+  tokenMasked: string | null;
+  newToken?: string | null;
+  origin: string;
+}): string {
+  const tokenValue = input.newToken ?? input.tokenMasked ?? '';
+  return `<div class="flex flex-wrap space-y-4 md:flex-nowrap md:space-y-0 md:space-x-10">
+  ${settingsNav('api')}
+  <div class="flex-grow min-w-0">
+    <div class="flex flex-col gap-2 md:flex-row md:justify-between md:items-end mb-4">
+      <h1 class="text-3xl md:text-4xl font-bold">API</h1>
+    </div>
+    ${
+      input.newToken
+        ? `<div class="alert alert-success mb-4"><span>${esc(t('api_token_has_been_updated'))} ${esc(t('please_copy_the_token_below_now_as_it_wont_be_shown_again'))}</span></div>`
+        : ''
+    }
+    <div class="card bg-base-200">
+      <div class="card-body p-6">
+        <label for="api_key" class="text-sm font-semibold">X-Auth-Token</label>
+        ${
+          input.tokenPrefix
+            ? `<div class="flex flex-col md:flex-row gap-4 mt-2">
+          <div class="flex w-full space-x-4">
+            <input id="api_key" type="text" value="${esc(tokenValue)}" class="input font-mono input-bordered w-full" autocomplete="off" readonly>
+            ${
+              input.newToken
+                ? `<button type="button" data-copy-value="${esc(input.newToken)}" data-copied-text="${esc(t('copied'))}" class="base-button" aria-label="${esc(t('copy'))}">
+              <span class="flex items-center justify-center space-x-2">${svgIcon('copy', 'w-6 h-6 text-white')}<span class="hidden md:inline" data-copy-label>${esc(t('copy'))}</span></span>
+            </button>`
+                : ''
+            }
+          </div>
+          <form method="post" action="/settings/api/rotate" class="inline-flex" data-confirm="${esc(t('remove_existing_api_token_and_generated_a_new_one_are_you_sure_'))}">
+            <button type="submit" class="white-button w-full justify-center">${svgIcon('reload', 'w-6 h-6')}<span>${esc(t('rotate'))}</span></button>
+          </form>
+        </div>`
+            : `<div class="mt-2">
+          <p class="opacity-70 mb-3">No API token has been generated yet. Generate one to authenticate REST API requests with the <code>X-Auth-Token</code> header.</p>
+          <form method="post" action="/settings/api/rotate">
+            <button type="submit" class="base-button">${svgIcon('plus', 'w-6 h-6')}<span>Generate API token</span></button>
+          </form>
+        </div>`
+        }
+      </div>
+    </div>
+    <div class="space-y-4 mt-4">
+      <div class="collapse collapse-plus bg-base-200 px-1">
+        <input type="checkbox">
+        <div class="collapse-title text-xl font-medium">
+          <div>${esc(t('request_signature_multiple_submitters_with_default_values'))}</div>
+          <div class="mt-1"><span class="badge badge-warning badge-lg">POST</span> <span class="badge badge-primary badge-lg">${esc(input.origin)}/api/submissions</span></div>
+        </div>
+        <div class="collapse-content">
+          <div class="mockup-code overflow-hidden"><pre data-prefix="$"><code>curl --location '${esc(input.origin)}/api/submissions' \\
+  --header 'X-Auth-Token: API_TOKEN' \\
+  --header 'Content-Type: application/json' \\
+  --data-raw '{
+    "template_id": 1,
+    "submitters": [
+      { "role": "First Party", "email": "signer@example.com", "values": { "Field name": "Default Value" } }
+    ]
+  }'</code></pre></div>
+        </div>
+      </div>
+      <div class="collapse collapse-plus bg-base-200 px-1">
+        <input type="checkbox">
+        <div class="collapse-title text-xl font-medium">
+          <div>${esc(t('template_details'))}</div>
+          <div class="mt-1"><span class="badge badge-info badge-lg">GET</span> <span class="badge badge-primary badge-lg">${esc(input.origin)}/api/templates/:id</span></div>
+        </div>
+        <div class="collapse-content">
+          <div class="mockup-code overflow-hidden"><pre data-prefix="$"><code>curl '${esc(input.origin)}/api/templates/1' \\
+  --header 'X-Auth-Token: API_TOKEN'</code></pre></div>
+        </div>
+      </div>
+      <div class="collapse collapse-plus bg-base-200 px-1">
+        <input type="checkbox">
+        <div class="collapse-title text-xl font-medium">
+          <div>Submissions &amp; submitters</div>
+          <div class="mt-1">
+            <span class="badge badge-info badge-lg">GET</span> <span class="badge badge-primary badge-lg">/api/submissions/:id</span>
+            <span class="badge badge-info badge-lg">GET</span> <span class="badge badge-primary badge-lg">/api/submitters/:id</span>
+          </div>
+        </div>
+        <div class="collapse-content">
+          <p class="opacity-80">Templates and submissions accept the same <code>X-Auth-Token</code> header. Create a submission with <code>POST /api/submissions</code>, list templates with <code>GET /api/templates</code>, and fetch a signer with <code>GET /api/submitters/:id</code>.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>`;
+}
+
+export interface WebhookView {
+  id: string;
+  url: string;
+  events: string[];
+  secret: string;
+  hmacSecret: string;
+  lastStatus: string | null;
+  lastResponseStatus: number | null;
+  lastAt: string | null;
+}
+
+export function settingsWebhooksBody(input: {
+  webhooks: WebhookView[];
+  availableEvents: readonly string[];
+  defaultEvents: string[];
+  flash?: string | null;
+}): string {
+  const rows = input.webhooks
+    .map(
+      (webhook) => `<div class="card bg-base-200">
+  <div class="card-body p-6 min-w-0">
+    <div class="flex flex-col md:flex-row md:items-start md:justify-between gap-2">
+      <div class="min-w-0">
+        <p class="flex items-center space-x-1">
+          ${svgIcon('world', 'w-6 h-6 shrink-0')}
+          <span class="text-xl font-semibold truncate">${esc(webhook.url)}</span>
+        </p>
+        <div class="flex flex-wrap gap-2 mt-2">
+          ${webhook.events.map((event) => `<span class="badge badge-outline">${esc(event)}</span>`).join('')}
+        </div>
+        <p class="text-sm opacity-70 mt-2 break-all">HMAC signing secret: <code>${esc(webhook.hmacSecret)}</code></p>
+        <p class="text-sm opacity-70 mt-1">Last delivery: ${
+          webhook.lastStatus
+            ? `${esc(webhook.lastStatus)}${webhook.lastResponseStatus ? ` (HTTP ${webhook.lastResponseStatus})` : ''} at ${esc(webhook.lastAt ?? '')}`
+            : 'no deliveries yet'
+        }</p>
+      </div>
+      <form method="post" action="/settings/webhooks/${esc(webhook.id)}/delete" class="inline-flex" data-confirm="${esc(t('are_you_sure_'))}">
+        <button type="submit" class="btn btn-warning btn-sm">${esc(t('delete'))}</button>
+      </form>
+    </div>
+  </div>
+</div>`,
+    )
+    .join('\n');
+
+  return `<div class="flex flex-wrap space-y-4 md:flex-nowrap md:space-y-0 md:space-x-10">
+  ${settingsNav('webhooks')}
+  <div class="flex-grow min-w-0">
+    <div class="flex flex-col gap-2 md:flex-row md:justify-between md:items-end mb-4">
+      <h1 class="text-3xl md:text-4xl font-bold">Webhooks</h1>
+    </div>
+    ${input.flash ? `<div class="alert mb-4"><span>${esc(input.flash)}</span></div>` : ''}
+    <div class="space-y-4">
+      ${rows || `<div class="card bg-base-200"><div class="card-body p-6 opacity-70">No webhooks configured yet. Add one below to receive form and submission events.</div></div>`}
+    </div>
+    <div class="card bg-base-200 mt-6">
+      <div class="card-body p-6">
+        <h2 class="text-xl font-semibold">${esc(t('new_webhook'))}</h2>
+        <form method="post" action="/settings/webhooks" class="space-y-4 mt-2">
+          <div class="form-control">
+            <label for="webhook_url" class="label">Webhook URL</label>
+            <input type="url" name="url" id="webhook_url" class="base-input" placeholder="https://example.com/hook" required>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-y-2">
+            ${input.availableEvents
+              .map(
+                (event) => `<label class="flex items-center space-x-2">
+              <input type="checkbox" name="events[]" value="${esc(event)}" class="base-checkbox" ${input.defaultEvents.includes(event) ? 'checked' : ''}>
+              <span>${esc(event)}</span>
+            </label>`,
+              )
+              .join('')}
+          </div>
+          <div class="form-control pt-2">
+            <button type="submit" class="base-button">${esc(t('save'))}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>`;
+}
+
+export function settingsUsersBody(input: {
+  users: Array<{ id: string; name: string; email: string; createdAt: string }>;
+}): string {
+  const rows = input.users
+    .map(
+      (user) => `<tr>
+  <td>${esc(user.name)}</td>
+  <td>${esc(user.email)}</td>
+  <td>${esc(t('owner'))}</td>
+  <td>${esc(formatShortDate(user.createdAt))}</td>
+</tr>`,
+    )
+    .join('');
+  return `<div class="flex flex-wrap space-y-4 md:flex-nowrap md:space-y-0">
+  ${settingsNav('users')}
+  <div class="flex-grow max-w-3xl">
+    <h1 class="text-3xl md:text-4xl font-bold mb-4">${esc(t('users'))}</h1>
+    <div class="overflow-x-auto">
+      <table class="table">
+        <thead><tr><th>${esc(t('name'))}</th><th>${esc(t('email'))}</th><th>${esc(t('role'))}</th><th>${esc(t('created_at'))}</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  </div>
 </div>`;
 }
 

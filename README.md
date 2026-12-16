@@ -23,7 +23,12 @@ signed PDF with an audit trail page.
     text/date steps, completed view, signature pad logic via `signature_pad`, i18n, etc.).
   - `app/views/icons/**` — all 150 SVG icon partials (compiled into `src/views/icons.ts` by the
     helper `scripts/gen-upstream-views.mjs`, which reads a local upstream checkout).
-  - `public/favicon*.png|ico|svg`, `apple-icon-180x180.png`, `preview.png` — site icons.
+  - `public/favicon*.png|ico|svg`, `apple-icon-180x180.png`, `preview.png`, `public/robots.txt`,
+    `public/logo.svg` — site icons / static assets.
+  - `public/fonts/DancingScript-Regular.otf` + `public/fonts/OFL.txt` — the Dancing Script font
+    (SIL OFL 1.1) vendored from <https://github.com/impallari/DancingScript> (the same source
+    upstream's Docker image downloads), served at `/fonts/DancingScript-Regular.otf` so the typed
+    signature renders in the correct font instead of falling back to a serif.
   - `tailwind.config.cjs` (upstream `tailwind.config.js`), `tailwind.application.config.cjs`,
     `tailwind.dynamic.config.cjs`, `tailwind.form.config.cjs`, `postcss.config.cjs` — Tailwind 3.4 +
     DaisyUI 3.9 configuration including the upstream `docuseal` theme. Renamed to `.cjs` because this
@@ -51,15 +56,23 @@ signed PDF with an audit trail page.
     (webpack's CSS-module array shape does not exist under Vite) and passes the CSS string to
     `CSSStyleSheet.replaceSync`.
   - `src/ui/builder.js`: custom element wrapper mounting upstream `TemplateBuilder` (in place of
-    upstream `elements/template_builder.js`), restricting field types to the five supported by this
-    port, hiding unsupported builder affordances (payment, phone, KBA, verification, conditions,
-    dynamic documents, revisions, Google Drive, download, upload/add-page inside the builder), and
-    supplying client-rendered page previews (pdf.js) as the `preview_images` URLs upstream expects
-    from Rails ActiveStorage. The `<template-builder>` host uses `display: block; width: 100%`
-    instead of upstream's `class="grid"` so the builder fills the page correctly without upstream's
-    webpack CSS environment.
+    upstream `elements/template_builder.js`) into an inner `<div>` (upstream's `ResizeObserver`
+    queries `div[data-v-app]`, which Vue only sets on the mount container), enabling all field types
+    this port can store/flatten (signature, initials, text, date, checkbox, number, select, radio,
+    multiple, image, file, stamp, cells, phone) and the in-builder upload button, hiding unsupported
+    affordances (payment, KBA, verification, conditions, dynamic documents, revisions, Google Drive,
+    download/add-page), and supplying client-rendered page previews (pdf.js) as the `preview_images`
+    URLs upstream expects from Rails ActiveStorage (also for documents uploaded inside the builder).
+    The `<template-builder>` host uses `display: block; width: 100%` instead of upstream's
+    `class="grid"`. The CSRF token from `<meta name="csrf-token">` is passed as `authenticityToken`
+    so the builder's `X-CSRF-Token` header passes the Worker's CSRF check.
   - `src/ui/sign.js`: custom element wrapper mounting upstream `submission_form/form.vue` (mirroring
-    upstream `app/javascript/form.js`) with this port's data attributes.
+    upstream `app/javascript/form.js`) with this port's data attributes, including `dryRun` for the
+    read-only template preview.
+  - `app/javascript/submission_form/phone_step.vue`: one guarded early-return in `submit()` so a
+    phone field with `preferences.no_verification` (set by `src/compat.ts` for this port) is
+    collected as a plain international number without SMS verification, since no SMS provider is
+    configured. All other upstream behaviour is unchanged.
 - The backend (Workers/Hono, D1 schema, R2 storage, PDF flattening with pdf-lib, auth, tests) is an
   original TypeScript implementation that follows upstream's data model and field semantics.
 
@@ -72,14 +85,42 @@ signed PDF with an audit trail page.
 - **Templates dashboard**: DocuSeal's templates dashboard (toggle view, heading, upload/create
   controls, template cards, empty-state dropzone). Uploading one or more PDFs creates a template and
   opens its builder.
-- **Template builder**: upstream `template-builder` Vue app — drag/drop or draw fields
-  (Signature, Initials, Text, Date, Checkbox only — other upstream field types are hidden), move and
-  resize, edit labels/required, add signer roles, rename the template. Autosave PUTs to
-  `/templates/:id` in upstream's payload shape.
+- **Template builder**: upstream `template-builder` Vue app — drag/drop or draw all supported field
+  types (signature, initials, text, date, checkbox, number, select, radio, multiple, image, file,
+  stamp, cells, phone), move and resize, edit labels/required/options/preferences, add/rename/remove
+  signer roles, rename the template, upload/add documents inside the builder, and open a read-only
+  form preview (`/templates/:id/form`) and template preferences (`/templates/:id/preferences`).
+  Autosave PUTs to `/templates/:id` in upstream's payload shape.
 - **Sending**: builder Send / template card Send opens an "Add New Recipients" page (adapted from
-  upstream's detailed recipient form) where each signer role gets a name and optional email. Links
-  are generated per signer; email is attempted only when the optional Cloudflare Email Sending
-  binding is configured.
+  upstream's detailed recipient form) where each signer role gets a name and optional email, plus an
+  optional custom subject/message, a preserved/any signing-order option, and "Add New" rows to send
+  several submissions at once. Links are generated per signer; email is attempted only when the
+  optional Cloudflare Email Sending binding is configured (otherwise copy-link UX is shown).
+- **Template management**: clone, archive + archived list + restore, permanent delete, dashboard
+  search, and rename (builder title edit persists).
+- **Multi-party & signing order**: add/rename/remove parties in the builder; per-submitter copy
+  link, resend email (when configured) and sign in-person on the detail page; preserved signing
+  order shows later signers an "Awaiting completion by the other party" page until earlier parties
+  finish, then notifies the next signer.
+- **Submissions management**: status tabs with counts, search, archive + archived list + restore,
+  permanent delete, combined signed-PDF + audit-certificate download, and per-submission event log.
+- **Settings**: Profile (name/email + password change with current-password check), API (generate /
+  rotate a token shown once, stored hashed), Webhooks (URL + event selection + HMAC secret + last
+  delivery status), and a Users list.
+- **REST API**: DocuSeal-compatible endpoints authenticated with `X-Auth-Token`
+  (`GET/POST /api/templates`, `GET /api/templates/:id`, `GET/POST /api/submissions`,
+  `GET /api/submissions/:id`, `GET /api/submitters/:id`), with prefill by field name. The existing
+  session-cookie `/api/*` endpoints continue to work.
+- **Webhooks**: `form.viewed`, `form.started`, `form.completed`, `submission.created`,
+  `submission.completed`, `submission.archived`, `template.*` events delivered via
+  `ctx.waitUntil(fetch(...))` with an `X-Docuseal-Signature: <ts>.<hmac-sha256>` header; delivery
+  status logged in D1 and shown on the Webhooks settings page.
+- **Security**: login rate limiting (5 failures / 15 min per IP and per email, stored in D1),
+  security headers (CSP with `frame-ancestors 'none'`, X-Frame-Options, X-Content-Type-Options,
+  Referrer-Policy, Permissions-Policy, HSTS on HTTPS), CSRF double-submit token on all
+  cookie-authenticated HTML form posts (hidden `_csrf` input injected server-side + `X-CSRF-Token`
+  for the Vue apps), and HttpOnly/SameSite=Lax/Secure session cookies. Failed login keeps the email
+  and renders the flash with HTTP 200.
 - **Submissions dashboard**: DocSeal's list cards with status badges, per-signer names/badges,
   copy-link buttons, download buttons, All/Pending/Completed tabs, and view toggle.
 - **Submission detail**: upstream-style header with submitter preview, logo/download actions,
@@ -100,16 +141,14 @@ signed PDF with an audit trail page.
 
 ## Not ported (out of scope for this port)
 
-Multi-tenant accounts/teams/roles; template folders, sharing, cloning, archiving, versions; dynamic
-documents/templates; HTML/DOCX/Google Drive imports; field types beyond signature, initials, text,
-date, checkbox (radio/multiple/file/payment/phone/KBA/verification/stamp/image/cells/formula/
-conditional fields are hidden in the builder); field options/formatting; enforced signing order;
-decline/resubmit/delegate/invite flows; email templates/reminders/SMS/2FA; SSO/MFA; i18n (English
-only); embedded SDKs; bulk CSV/XLSX sends; API keys, DocuSeal-compatible REST API and webhooks;
-PDF signature verification; S3/GCS/Azure storage; PostgreSQL/MySQL; native iOS/Android shells; the
-settings/profile/account/admin screens; the newsletter/app-tour onboarding prompt. Uploading or
-adding pages from inside the builder is disabled — uploads happen from the dashboard; PDF page
-previews are rendered client-side with pdf.js rather than Rails ActiveStorage.
+Multi-tenant accounts/teams/roles; template folders/sharing/versions; dynamic documents/templates;
+HTML/DOCX/Google Drive imports; payment/KBA/verification/formula/conditional field types; SMS
+verification (phone is a plain input); decline/resubmit/delegate/invite flows (the copied
+`submission_form` does not render a decline control under this port's props); email
+templates/reminders/2FA; SSO/MFA; i18n (English only); embedded SDKs; bulk CSV/XLSX sends; PDF
+signature verification; S3/GCS/Azure storage; PostgreSQL/MySQL; native iOS/Android shells; the
+newsletter/app-tour onboarding prompt. PDF page previews are rendered client-side with pdf.js
+rather than Rails ActiveStorage.
 
 ## Architecture
 
@@ -281,6 +320,21 @@ Server-rendered pages and form endpoints (used by the DocuSeal frontend):
 | POST | `/s/:token/upload` | Signature/initials image upload from upstream signature pad |
 | GET | `/s/:token/attachments/:id` | Serve uploaded signature image preview to the form |
 | POST | `/s/:token/view` | No-op view ping used by the upstream form |
+| GET/POST | `/templates/:id/preferences` | Template preferences (signing order, message, expiration) |
+| GET | `/templates/:id/form` | Read-only signer-form preview of the template |
+| POST | `/templates/:id/clone|archive|restore|delete` | Template management |
+| GET | `/templates/archived` | Archived templates list |
+| POST | `/submissions/:id/archive|restore|delete` | Submission management |
+| POST | `/submissions/:id/submitters/:sid/resend` | Re-send a signing email (when configured) |
+| GET/POST | `/settings/profile`, `/settings/profile/password` | Profile + password change |
+| GET/POST | `/settings/api`, `/settings/api/rotate` | API token (shown once, stored hashed) |
+| GET/POST | `/settings/webhooks`, `/settings/webhooks/:id/delete` | Webhook URLs + events + HMAC secret |
+| GET | `/settings/users` | Users list |
+| GET | `/fonts/:file`, `/robots.txt`, `/logo.svg` | Vendored font / static assets |
+
+REST API (also accepts the session cookie; `X-Auth-Token` selects the DocuSeal-shaped responses):
+`GET/POST /api/templates`, `GET /api/templates/:id`, `GET/POST /api/submissions`,
+`GET /api/submissions/:id`, `GET /api/submitters/:id`.
 
 ## Security notes
 
@@ -294,17 +348,35 @@ Server-rendered pages and form endpoints (used by the DocuSeal frontend):
   25 MB limit. Signature uploads (PNG/JPEG/WebP) are limited to 2 MB and served only to the matching
   signing link; values are validated (PNG magic bytes, dates, required fields) server-side.
 - All SQL uses bound parameters; request bodies are validated with zod or parsed field-by-field.
+- Login rate limiting: 5 failed attempts per 15 minutes, tracked per IP and per email in D1
+  (`login_attempts`); a limited login returns HTTP 429 with `Retry-After`. Failed logins keep the
+  submitted email and render the flash with HTTP 200 (no console error).
+- Security headers on every response: CSP (`default-src 'self'`, `img-src 'self' data: blob:`,
+  `worker-src 'self' blob:`, `frame-ancestors 'none'`, …), `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, and HSTS on HTTPS.
+- CSRF: a double-submit `ds_csrf` cookie; every server-rendered POST form gets a hidden `_csrf`
+  input injected by middleware, and the Vue apps send `X-CSRF-Token` from
+  `<meta name="csrf-token">`. Cookie-authenticated form posts are rejected (403) without a matching
+  token. JSON `/api/*` requests are protected by CORS preflight; signer `/s/*` routes are
+  token-scoped and exempt.
+- API tokens: random `ds_…` tokens stored only as SHA-256 hashes (shown once at generation);
+  `X-Auth-Token` is verified by hash. Webhook deliveries are signed with
+  `X-Docuseal-Signature: <timestamp>.<hex HMAC-SHA256(secret, "timestamp.body")>`.
 
 ## Tests
 
-- `npm test` — 22 Vitest tests: PDF flattening (values land on pages, signature image embedded,
-  audit page appended and paginated, text extracted back with pdf.js), field validation, schema
-  bounds, password hashing.
+- `npm test` — 30 Vitest tests: PDF flattening for all field types (values land on pages, signature/
+  image embedded, audit page appended, text extracted back with pdf.js), field validation, schema
+  bounds, password hashing, compat options round-trip, login rate limiting, API-token auth, and
+  webhook HMAC signing.
 - `node scripts/integration.mjs` — JSON API end-to-end against a fresh running instance:
   bootstrap/lock, login/logout, template + upload, two-signer submission, invalid/forged/duplicate
-  submit rejection, final PDF generation, audit events, download, list summaries.
-- `BASE_URL=... npx playwright test` — browser flow at 1440×900 and 390×844 against the upstream-style
-  UI: setup/sign-in, upload PDF, place Signature/Text/Date/Checkbox fields in DocuSeal's builder,
-  send to a signer, complete DocuSeal's signing form (typed signature), reach the completed page,
-  download and inspect the signed PDF (flattened text + audit trail page), then check the admin
-  submissions list, submission detail/event log and admin PDF download.
+  submit rejection, final PDF generation, audit events, download, list summaries, plus the
+  DocuSeal-compatible REST API (`X-Auth-Token`) and webhook delivery to a local receiver with HMAC
+  verification.
+- `BASE_URL=... npx playwright test` — browser flows at 1440×900 and 390×844: setup/sign-in, failed
+  login + rate limit, security headers, icon-centering audit, 404 font; all field types placed in the
+  builder and filled on the signer page (draw/type/upload) with signed-PDF text + image checks;
+  two-party preserved signing order; template rename/clone/archive/restore/delete/search;
+  submissions filters/search/archive; settings profile/password/API token/webhook; and a mobile
+  all-types signer pass. Asserts zero unexpected console/page errors and 4xx/5xx responses.

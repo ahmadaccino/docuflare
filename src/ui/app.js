@@ -47,6 +47,48 @@ document.addEventListener('click', async (event) => {
   }
 });
 
+document.addEventListener('submit', (event) => {
+  const form = event.target instanceof HTMLFormElement ? event.target : null;
+  if (!form) return;
+  const message = form.getAttribute('data-confirm');
+  if (message && !window.confirm(message)) event.preventDefault();
+});
+
+let submissionGroupIndex = 1;
+document.addEventListener('click', (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  const addButton = target.closest('[data-add-submission-group]');
+  if (addButton) {
+    event.preventDefault();
+    const template = document.getElementById('submission_group_template');
+    const container = document.getElementById('extra_submission_groups');
+    if (!template || !container) return;
+    const index = submissionGroupIndex++;
+    const html = template.innerHTML
+      .replaceAll('__GROUP__', String(index))
+      .replaceAll('__GROUP_PLUS_ONE__', String(index + 1));
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = html.trim();
+    const group = wrapper.firstElementChild;
+    if (group) container.appendChild(group);
+    return;
+  }
+  const removeButton = target.closest('[data-remove-submission-group]');
+  if (removeButton) {
+    event.preventDefault();
+    const group = removeButton.closest('#extra_submission_groups > *');
+    group?.remove();
+  }
+});
+
+document.addEventListener('change', (event) => {
+  const target = event.target;
+  if (target instanceof HTMLSelectElement && target.matches('[data-autosubmit-select]')) {
+    target.form?.submit();
+  }
+});
+
 window.addEventListener('DOMContentLoaded', () => {
   renderDocumentPreviews();
   const flash = document.querySelector('[data-flash]');

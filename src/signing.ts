@@ -1,15 +1,23 @@
 import type { Env } from './env';
 import type { FieldValues, TemplateField } from '@shared/types';
+import { trySendSigningEmail } from './email';
 import { finalizeSubmissionIfComplete } from './finalize';
-import { nowIso } from './lib';
+import { nowIso, safeJsonParse } from './lib';
+import type { TemplatePreferences } from '@shared/types';
 import { validateSubmitterValues } from './sign-validation';
-import { insertAudit, submissionFields, type SubmissionRow, type SubmitterRow } from './store';
+import {
+  insertAudit,
+  submissionFields,
+  type SubmissionRow,
+  type SubmitterRow,
+} from './store';
+import { dispatchWebhooks, serializeSubmitterForWebhook, type WaitUntil } from './webhooks';
 
 export type SignerSubmitResult =
   | { ok: true; submissionCompleted: boolean; downloadUrl: string | null }
   | { ok: false; status: 400 | 409; error: string; message: string; fieldUuid?: string };
 
-function fieldHasValue(field: TemplateField, values: FieldValues): boolean {
+export function fieldHasValue(field: TemplateField, values: FieldValues): boolean {
   const value = values[field.id];
   if (!value) return false;
   switch (field.type) {
@@ -18,9 +26,20 @@ function fieldHasValue(field: TemplateField, values: FieldValues): boolean {
       return Boolean(value.imageDataUrl);
     case 'text':
     case 'date':
+    case 'number':
+    case 'select':
+    case 'radio':
+    case 'cells':
+    case 'phone':
       return Boolean(value.text && value.text.trim().length > 0);
     case 'checkbox':
       return value.checked === true;
+    case 'multiple':
+      return (value.selections ?? []).length > 0;
+    case 'image':
+    case 'stamp':
+    case 'file':
+      return (value.attachments ?? []).length > 0;
   }
 }
 
@@ -31,6 +50,67 @@ export function signerFieldsFor(
   return submissionFields(submission).filter(
     (field) => field.submitterId === submitter.template_submitter_id,
   );
+}
+
+/**
+ * Whether this submitter may sign now. When the template preserves signing order, every earlier
+ * submitter (by creation order) must already be completed.
+ */
+export async function isSubmitterAllowedToSign(
+  env: Env,
+  submission: SubmissionRow,
+  submitter: SubmitterRow,
+): Promise<boolean> {
+  const preferences = safeJsonParse<TemplatePreferences>(submission.preferences_json ?? '{}', {});
+  if (preferences.signingOrder !== 'preserved') return true;
+  const result = await env.DB.prepare(
+    "SELECT id FROM submitters WHERE submission_id = ? AND status != 'completed' ORDER BY created_at ASC, rowid ASC",
+  )
+    .bind(submission.id)
+    .all<{ id: string }>();
+  const firstPending = (result.results ?? [])[0];
+  return !firstPending || firstPending.id === submitter.id;
+}
+
+/** Emails the next pending signer when a template preserves signing order. */
+async function notifyNextSigner(
+  env: Env,
+  submission: SubmissionRow,
+  origin: string | undefined,
+  ip: string | null,
+  userAgent: string | null,
+  waitUntil?: WaitUntil,
+): Promise<void> {
+  if (!origin) return;
+  const preferences = safeJsonParse<TemplatePreferences>(submission.preferences_json ?? '{}', {});
+  if (preferences.signingOrder !== 'preserved') return;
+  const next = await env.DB.prepare(
+    "SELECT * FROM submitters WHERE submission_id = ? AND status != 'completed' ORDER BY created_at ASC, rowid ASC LIMIT 1",
+  )
+    .bind(submission.id)
+    .first<SubmitterRow>();
+  if (!next || !next.email) return;
+  const url = `${origin}/sign/${next.token}`;
+  const status = await trySendSigningEmail(env, {
+    to: next.email,
+    signerName: next.name,
+    submissionName: submission.name,
+    url,
+    message: preferences.message,
+    subject: preferences.subject,
+  });
+  await insertAudit(env, {
+    submissionId: submission.id,
+    submitterId: next.id,
+    type: status === 'sent' ? 'link.sent' : 'link.created',
+    detail:
+      status === 'sent'
+        ? `${next.role_name}: Signing link emailed to ${next.email} after the previous party completed`
+        : `${next.role_name}: Signing order unlocked — share the signing link manually`,
+    ip,
+    userAgent,
+  });
+  void waitUntil;
 }
 
 /**
@@ -46,6 +126,8 @@ export async function submitSignerValues(
     values: FieldValues;
     ip: string | null;
     userAgent: string | null;
+    origin?: string;
+    waitUntil?: WaitUntil;
   },
 ): Promise<SignerSubmitResult> {
   const { submission, submitter } = input;
@@ -54,6 +136,16 @@ export async function submitSignerValues(
   }
   if (submission.status === 'completed') {
     return { ok: false, status: 409, error: 'already_completed', message: 'This document has already been completed.' };
+  }
+
+  const allowed = await isSubmitterAllowedToSign(env, submission, submitter);
+  if (!allowed) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'awaiting_other_party',
+      message: 'Awaiting completion by the other party.',
+    };
   }
 
   const fields = signerFieldsFor(submission, submitter);
@@ -89,7 +181,27 @@ export async function submitSignerValues(
     userAgent: input.userAgent,
   });
 
-  const finalize = await finalizeSubmissionIfComplete(env, submission.id);
+  dispatchWebhooks(
+    env,
+    'form.completed',
+    serializeSubmitterForWebhook({
+      id: submitter.id,
+      submissionId: submission.id,
+      roleName: submitter.role_name,
+      name: submitter.name,
+      email: submitter.email,
+      token: submitter.token,
+      status: 'completed',
+    }),
+    input.waitUntil,
+  );
+
+  const finalize = await finalizeSubmissionIfComplete(env, submission.id, input.waitUntil);
+
+  if (!finalize.completed) {
+    await notifyNextSigner(env, submission, input.origin, input.ip, input.userAgent, input.waitUntil);
+  }
+
   return {
     ok: true,
     submissionCompleted: finalize.completed,

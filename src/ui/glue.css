@@ -1,0 +1,11 @@
+/* Glue CSS for the Cloudflare port (not upstream).
+   The upstream builder's split Save button uses asymmetric padding (!pr-2) so on mobile, where the
+   label is hidden, the floppy icon sits 4px off-centre inside the round-ish button. Centre it. */
+@media (max-width: 767px) {
+  #save_button_container button.base-button {
+    padding-left: 0.5rem !important;
+    padding-right: 0.5rem !important;
+    align-items: center;
+    justify-content: center;
+  }
+}

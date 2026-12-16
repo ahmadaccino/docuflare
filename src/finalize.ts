@@ -4,12 +4,14 @@ import { nowIso, safeJsonParse, sha256Hex } from './lib';
 import { buildSignedPdf } from './pdf/fill';
 import {
   insertAudit,
+  loadSubmissionAttachments,
   snapshotDocuments,
   submissionFields,
   type AuditRow,
   type SubmissionRow,
   type SubmitterRow,
 } from './store';
+import { dispatchWebhooks, serializeSubmissionForWebhook, type WaitUntil } from './webhooks';
 
 export interface FinalizeResult {
   completed: boolean;
@@ -20,7 +22,11 @@ export interface FinalizeResult {
  * Called after a submitter signs. When every submitter has completed, builds the flattened
  * signed PDF (plus audit trail page), stores it in R2 and marks the submission completed.
  */
-export async function finalizeSubmissionIfComplete(env: Env, submissionId: string): Promise<FinalizeResult> {
+export async function finalizeSubmissionIfComplete(
+  env: Env,
+  submissionId: string,
+  waitUntil?: WaitUntil,
+): Promise<FinalizeResult> {
   const submission = await env.DB.prepare('SELECT * FROM submissions WHERE id = ?')
     .bind(submissionId)
     .first<SubmissionRow>();
@@ -62,10 +68,25 @@ export async function finalizeSubmissionIfComplete(env: Env, submissionId: strin
     .all<AuditRow>();
   const completedAt = nowIso();
 
+  // Resolve uploaded image/file/stamp attachments referenced by signer values from R2.
+  const attachmentRows = await loadSubmissionAttachments(env, submissionId);
+  const attachments: Record<string, { id: string; bytes: Uint8Array; contentType: string; filename: string }> = {};
+  for (const row of attachmentRows) {
+    const object = await env.DOCS.get(row.r2_key);
+    if (!object) continue;
+    attachments[row.id] = {
+      id: row.id,
+      bytes: new Uint8Array(await object.arrayBuffer()),
+      contentType: row.content_type,
+      filename: row.filename,
+    };
+  }
+
   const bytes = await buildSignedPdf({
     documents: documentsForFill,
     fields,
     values,
+    attachments,
     audit: {
       submissionId,
       submissionName: submission.name,
@@ -109,5 +130,19 @@ export async function finalizeSubmissionIfComplete(env: Env, submissionId: strin
     ip: null,
     userAgent: null,
   });
+  dispatchWebhooks(
+    env,
+    'submission.completed',
+    serializeSubmissionForWebhook({
+      id: submission.id,
+      templateId: submission.template_id,
+      templateName: submission.template_name,
+      name: submission.name,
+      status: 'completed',
+      createdAt: submission.created_at,
+      completedAt,
+    }),
+    waitUntil,
+  );
   return { completed: true, signedPdfSize: bytes.byteLength };
 }

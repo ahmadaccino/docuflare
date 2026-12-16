@@ -4,6 +4,12 @@ import { createSession, destroySession, getSessionUser, hashPassword, verifyPass
 import { fail, zodMessage, type AppBindings } from '../http';
 import { nowIso, newId } from '../lib';
 import { loginSchema, signupSchema } from '../schemas';
+import {
+  checkLoginRateLimit,
+  clearLoginFailures,
+  clientIpFromHeaders,
+  recordLoginFailure,
+} from '../rate-limit';
 
 export const authRoutes = new Hono<AppBindings>();
 
@@ -46,12 +52,20 @@ authRoutes.post('/login', async (c) => {
   if (!parsed.success) return fail(c, 400, 'validation_error', zodMessage(parsed.error));
 
   const { email, password } = parsed.data;
+  const ip = clientIpFromHeaders(c.req.raw.headers);
+  const limit = await checkLoginRateLimit(c.env.DB, { ip, email });
+  if (limit.limited) {
+    c.header('Retry-After', String(limit.retryAfterSeconds));
+    return fail(c, 429, 'rate_limited', 'Too many attempts. Try again later.');
+  }
   const user = await c.env.DB.prepare('SELECT id, email, name, password_hash FROM users WHERE email = ?')
     .bind(email.toLowerCase())
     .first<{ id: string; email: string; name: string; password_hash: string }>();
   if (!user || !(await verifyPassword(password, user.password_hash))) {
+    await recordLoginFailure(c.env.DB, { ip, email });
     return fail(c, 401, 'invalid_credentials', 'Email or password is incorrect.');
   }
+  await clearLoginFailures(c.env.DB, { ip, email });
   await createSession(c, user.id);
   return c.json({ user: { id: user.id, email: user.email, name: user.name } });
 });

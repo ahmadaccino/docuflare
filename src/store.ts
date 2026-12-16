@@ -16,6 +16,18 @@ export interface SubmissionRow {
   signed_pdf_size: number | null;
   created_at: string;
   completed_at: string | null;
+  archived_at?: string | null;
+  preferences_json?: string | null;
+}
+
+export interface SignerAttachmentRow {
+  id: string;
+  submission_id: string;
+  submitter_id: string;
+  r2_key: string;
+  filename: string;
+  content_type: string;
+  created_at: string;
 }
 
 export interface SubmitterRow {
@@ -118,6 +130,7 @@ export function toSubmissionDetail(
     events: events.map(toAuditEvent),
     hasSignedPdf: Boolean(submission.signed_pdf_key),
     signedPdfSize: submission.signed_pdf_size,
+    archivedAt: submission.archived_at ?? null,
   };
 }
 
@@ -146,6 +159,15 @@ export async function insertAudit(
       nowIso(),
     )
     .run();
+}
+
+export async function loadSubmissionAttachments(env: Env, submissionId: string): Promise<SignerAttachmentRow[]> {
+  const result = await env.DB.prepare(
+    'SELECT * FROM signer_attachments WHERE submission_id = ? ORDER BY created_at ASC, rowid ASC',
+  )
+    .bind(submissionId)
+    .all<SignerAttachmentRow>();
+  return result.results ?? [];
 }
 
 export async function loadSubmissionBundle(
