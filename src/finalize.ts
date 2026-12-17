@@ -1,6 +1,7 @@
 import type { Env } from './env';
 import type { FieldValues, TemplateField } from '@shared/types';
 import { nowIso, safeJsonParse, sha256Hex } from './lib';
+import { isEmailConfigured, sendCompletionNotifications } from './email';
 import { buildSignedPdf } from './pdf/fill';
 import {
   insertAudit,
@@ -25,8 +26,9 @@ export interface FinalizeResult {
 export async function finalizeSubmissionIfComplete(
   env: Env,
   submissionId: string,
-  waitUntil?: WaitUntil,
+  options: { origin?: string; waitUntil?: WaitUntil } = {},
 ): Promise<FinalizeResult> {
+  const { origin, waitUntil } = options;
   const submission = await env.DB.prepare('SELECT * FROM submissions WHERE id = ?')
     .bind(submissionId)
     .first<SubmissionRow>();
@@ -144,5 +146,62 @@ export async function finalizeSubmissionIfComplete(
     }),
     waitUntil,
   );
+
+  if (origin) {
+    try {
+      if (await isEmailConfigured(env)) {
+        const results = await sendCompletionNotifications(env, {
+          origin,
+          submissionId: submission.id,
+          submissionName: submission.name,
+          submitters: list.map((row) => ({
+            name: row.name,
+            email: row.email,
+            token: row.token,
+            roleName: row.role_name,
+          })),
+        });
+        for (const result of results) {
+          if (result.status === 'sent') {
+            await insertAudit(env, {
+              submissionId: submission.id,
+              submitterId: null,
+              type: 'email.sent',
+              detail: `${result.role}: Completion notification emailed to ${result.to}`,
+              ip: null,
+              userAgent: null,
+            });
+          } else if (result.status === 'failed') {
+            await insertAudit(env, {
+              submissionId: submission.id,
+              submitterId: null,
+              type: 'email.failed',
+              detail: `${result.role}: Completion notification to ${result.to} failed — ${result.error ?? 'unknown error'}`,
+              ip: null,
+              userAgent: null,
+            });
+          }
+        }
+      } else {
+        await insertAudit(env, {
+          submissionId: submission.id,
+          submitterId: null,
+          type: 'email.not_configured',
+          detail: 'Email not configured — completion notification not sent; share the signed document manually',
+          ip: null,
+          userAgent: null,
+        });
+      }
+    } catch (error) {
+      await insertAudit(env, {
+        submissionId: submission.id,
+        submitterId: null,
+        type: 'email.failed',
+        detail: `Completion notification failed — ${error instanceof Error ? error.message.slice(0, 200) : 'unknown error'}`,
+        ip: null,
+        userAgent: null,
+      }).catch(() => undefined);
+    }
+  }
   return { completed: true, signedPdfSize: bytes.byteLength };
 }

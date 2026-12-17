@@ -96,6 +96,12 @@ export function navbar(user: AuthUser | null, path: string): string {
           </a>
         </li>
         <li>
+          <a href="/settings/email" class="flex items-center">
+            ${svgIcon('mail', 'w-5 h-5 flex-shrink-0 stroke-2')}
+            <span class="mr-1 whitespace-nowrap">Email</span>
+          </a>
+        </li>
+        <li>
           <a href="/settings/api" class="flex items-center">
             ${svgIcon('api', 'w-5 h-5 flex-shrink-0 stroke-2')}
             <span class="mr-1 whitespace-nowrap">API</span>

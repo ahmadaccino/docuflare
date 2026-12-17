@@ -1,5 +1,14 @@
 import type { Env } from './env';
-import type { AuditEvent, DocumentMeta, SubmissionDetail, SubmissionSubmitter, TemplateField, FieldValues } from '@shared/types';
+import type {
+  AuditEvent,
+  DocumentMeta,
+  FieldValues,
+  SubmissionDetail,
+  SubmissionStatus,
+  SubmissionSubmitter,
+  SubmitterStatus,
+  TemplateField,
+} from '@shared/types';
 import { newId, nowIso, safeJsonParse } from './lib';
 
 export interface SubmissionRow {
@@ -7,7 +16,7 @@ export interface SubmissionRow {
   template_id: string;
   template_name: string;
   name: string;
-  status: 'pending' | 'completed';
+  status: SubmissionStatus;
   fields_json: string;
   submitters_json: string;
   documents_json: string;
@@ -16,6 +25,8 @@ export interface SubmissionRow {
   signed_pdf_size: number | null;
   created_at: string;
   completed_at: string | null;
+  declined_at?: string | null;
+  decline_reason?: string | null;
   archived_at?: string | null;
   preferences_json?: string | null;
 }
@@ -38,10 +49,12 @@ export interface SubmitterRow {
   name: string;
   email: string | null;
   token: string;
-  status: 'pending' | 'opened' | 'completed';
+  status: SubmitterStatus;
   values_json: string;
   opened_at: string | null;
   completed_at: string | null;
+  declined_at?: string | null;
+  decline_reason?: string | null;
   ip: string | null;
   user_agent: string | null;
   created_at: string;
@@ -94,6 +107,8 @@ export function toSubmitter(row: SubmitterRow): SubmissionSubmitter {
     status: row.status,
     openedAt: row.opened_at,
     completedAt: row.completed_at,
+    declinedAt: row.declined_at ?? null,
+    declineReason: row.decline_reason ?? null,
     values: safeJsonParse<FieldValues>(row.values_json, {}),
   };
 }
@@ -124,6 +139,8 @@ export function toSubmissionDetail(
     status: submission.status,
     createdAt: submission.created_at,
     completedAt: submission.completed_at,
+    declinedAt: submission.declined_at ?? null,
+    declineReason: submission.decline_reason ?? null,
     documents: documentsMeta(submission),
     fields: submissionFields(submission),
     submitters: submitters.map(toSubmitter),

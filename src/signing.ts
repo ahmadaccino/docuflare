@@ -61,6 +61,7 @@ export async function isSubmitterAllowedToSign(
   submission: SubmissionRow,
   submitter: SubmitterRow,
 ): Promise<boolean> {
+  if (submission.status !== 'pending') return false;
   const preferences = safeJsonParse<TemplatePreferences>(submission.preferences_json ?? '{}', {});
   if (preferences.signingOrder !== 'preserved') return true;
   const result = await env.DB.prepare(
@@ -84,6 +85,7 @@ async function notifyNextSigner(
   if (!origin) return;
   const preferences = safeJsonParse<TemplatePreferences>(submission.preferences_json ?? '{}', {});
   if (preferences.signingOrder !== 'preserved') return;
+  if (preferences.sendEmail === false) return;
   const next = await env.DB.prepare(
     "SELECT * FROM submitters WHERE submission_id = ? AND status != 'completed' ORDER BY created_at ASC, rowid ASC LIMIT 1",
   )
@@ -133,6 +135,9 @@ export async function submitSignerValues(
   const { submission, submitter } = input;
   if (submitter.status === 'completed') {
     return { ok: false, status: 409, error: 'already_completed', message: 'You have already submitted this document.' };
+  }
+  if (submitter.status === 'declined' || submission.status === 'declined') {
+    return { ok: false, status: 409, error: 'declined', message: 'Form has been declined.' };
   }
   if (submission.status === 'completed') {
     return { ok: false, status: 409, error: 'already_completed', message: 'This document has already been completed.' };
@@ -196,7 +201,10 @@ export async function submitSignerValues(
     input.waitUntil,
   );
 
-  const finalize = await finalizeSubmissionIfComplete(env, submission.id, input.waitUntil);
+  const finalize = await finalizeSubmissionIfComplete(env, submission.id, {
+    origin: input.origin,
+    waitUntil: input.waitUntil,
+  });
 
   if (!finalize.completed) {
     await notifyNextSigner(env, submission, input.origin, input.ip, input.userAgent, input.waitUntil);

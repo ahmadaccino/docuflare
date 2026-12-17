@@ -143,6 +143,8 @@ export function serializeSubmitterForWebhook(input: {
   email: string | null;
   token: string;
   status: string;
+  declinedAt?: string | null;
+  declineReason?: string | null;
 }): Record<string, unknown> {
   return {
     id: input.id,
@@ -153,6 +155,8 @@ export function serializeSubmitterForWebhook(input: {
     email: input.email,
     slug: input.token,
     status: input.status,
+    declined_at: input.declinedAt ?? null,
+    decline_reason: input.declineReason ?? null,
     submission_url: `/sign/${input.token}`,
   };
 }

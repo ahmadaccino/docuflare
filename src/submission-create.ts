@@ -25,6 +25,8 @@ export async function createSubmission(
     ip: string | null;
     userAgent: string | null;
     preferences?: Partial<TemplatePreferences>;
+    /** Send invitation emails (default true). When false links are created without emailing. */
+    sendEmail?: boolean;
     waitUntil?: WaitUntil;
   },
 ): Promise<CreateSubmissionResult> {
@@ -56,7 +58,12 @@ export async function createSubmission(
   if (inputByRole.size !== roles.length || roles.some((role) => !inputByRole.has(role.id))) {
     return { ok: false, status: 400, error: 'validation_error', message: 'Provide a name for each signer role in this template' };
   }
-  const preferences: TemplatePreferences = { ...templatePreferences(template), ...(input.preferences ?? {}) };
+  const preferences: TemplatePreferences = {
+    ...templatePreferences(template),
+    ...(input.preferences ?? {}),
+  };
+  const sendEmail = input.sendEmail !== false;
+  preferences.sendEmail = sendEmail;
   const submissionId = newId();
   const now = nowIso();
   const submissionName = input.name?.trim() || template.name;
@@ -131,6 +138,8 @@ export async function createSubmission(
     let emailStatus: SignerLink['emailStatus'];
     if (deferred) {
       emailStatus = 'deferred';
+    } else if (!sendEmail) {
+      emailStatus = 'skipped';
     } else if (email) {
       emailStatus = await trySendSigningEmail(env, {
         to: email,
@@ -150,7 +159,9 @@ export async function createSubmission(
         ? `Signing link emailed to ${email}`
         : emailStatus === 'failed'
           ? `Email to ${email ?? 'signer'} failed — share the signing link manually`
-          : 'Signing link created — email not configured, share manually';
+          : emailStatus === 'skipped'
+            ? 'Signing link created — email sending disabled'
+            : 'Signing link created — email not configured, share manually';
     await insertAudit(env, {
       submissionId,
       submitterId,

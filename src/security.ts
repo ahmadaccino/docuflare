@@ -94,10 +94,12 @@ export const securityMiddleware: MiddlewareHandler<AppBindings> = async (c, next
     const contentType = (c.req.header('content-type') ?? '').toLowerCase();
     // JSON requests are protected by the browser's CORS preflight (no cross-origin form can send
     // application/json); signer routes are token-scoped without cookies; REST API may use X-Auth-Token.
+    // Signer routes are token-scoped and exempt from cookie CSRF, except the signer decline
+    // POST, which is a browser form post and must present the double-submit CSRF token.
+    const isSignerDecline = /^\/sign\/[^/]+\/decline$/.test(path);
     const exempt =
       path.startsWith('/api/') ||
-      path.startsWith('/s/') ||
-      path.startsWith('/sign/') ||
+      ((path.startsWith('/s/') || path.startsWith('/sign/')) && !isSignerDecline) ||
       contentType.includes('application/json');
     if (!exempt) {
       const cookieToken = getCookie(c, CSRF_COOKIE) ?? '';

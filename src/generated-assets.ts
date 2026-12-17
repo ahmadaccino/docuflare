@@ -6,22 +6,22 @@ export interface AssetEntry {
 
 export const ASSETS: Record<'app' | 'builder' | 'sign', AssetEntry> = {
   "app": {
-    "file": "/assets/app-BQGs3A1P.js",
+    "file": "/assets/app-DanHtm1k.js",
     "css": [
-      "/assets/pdf-preview-CZKI5ZMl.css"
+      "/assets/pdf-preview-0aIJwGb-.css"
     ]
   },
   "builder": {
-    "file": "/assets/builder-BxTQp07f.js",
+    "file": "/assets/builder-IXlNbVKW.js",
     "css": [
       "/assets/builder-C9kItPz2.css",
-      "/assets/pdf-preview-CZKI5ZMl.css"
+      "/assets/pdf-preview-0aIJwGb-.css"
     ]
   },
   "sign": {
-    "file": "/assets/sign-Blzq3Uac.js",
+    "file": "/assets/sign-Bw18qk4x.js",
     "css": [
-      "/assets/pdf-preview-CZKI5ZMl.css"
+      "/assets/pdf-preview-0aIJwGb-.css"
     ]
   }
 };

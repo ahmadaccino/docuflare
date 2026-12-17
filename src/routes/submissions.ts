@@ -30,6 +30,8 @@ function submitterApiObject(row: SubmitRowLike): Record<string, unknown> {
     created_at: row.created_at ?? null,
     opened_at: row.opened_at ?? null,
     completed_at: row.completed_at ?? null,
+    declined_at: row.declined_at ?? null,
+    decline_reason: row.decline_reason ?? null,
   };
 }
 
@@ -45,6 +47,8 @@ interface SubmitRowLike {
   created_at?: string | null;
   opened_at?: string | null;
   completed_at?: string | null;
+  declined_at?: string | null;
+  decline_reason?: string | null;
 }
 
 function submissionApiObject(bundle: {
@@ -59,6 +63,8 @@ function submissionApiObject(bundle: {
     status: bundle.submission.status,
     created_at: bundle.submission.created_at,
     completed_at: bundle.submission.completed_at,
+    declined_at: bundle.submission.declined_at ?? null,
+    decline_reason: bundle.submission.decline_reason ?? null,
     archived_at: bundle.submission.archived_at ?? null,
     submitters: bundle.submitters.map((row) => submitterApiObject(row)),
   };
@@ -91,6 +97,8 @@ submissionRoutes.get('/', async (c) => {
     createdAt: row.created_at,
     completedAt: row.completed_at,
     archivedAt: row.archived_at ?? null,
+    declinedAt: row.declined_at ?? null,
+    declineReason: row.decline_reason ?? null,
   }));
   return c.json({ submissions });
 });

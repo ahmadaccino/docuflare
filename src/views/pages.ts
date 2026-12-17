@@ -34,12 +34,14 @@ function submitterStatusLabel(status: string): string {
   if (status === 'pending') return t('awaiting');
   if (status === 'opened') return t('opened');
   if (status === 'completed') return t('completed');
+  if (status === 'declined') return t('declined');
   return status;
 }
 
 function submitterBadgeClass(status: string): string {
   if (status === 'completed') return 'badge-success';
   if (status === 'opened') return 'badge-warning';
+  if (status === 'declined') return 'badge-error';
   return 'badge-info';
 }
 
@@ -306,6 +308,8 @@ export interface SubmissionCardSubmitter {
   token: string;
   openedAt: string | null;
   completedAt: string | null;
+  declinedAt?: string | null;
+  declineReason?: string | null;
 }
 
 export interface SubmissionCardView {
@@ -313,11 +317,13 @@ export interface SubmissionCardView {
   templateId: string;
   templateName: string;
   name: string;
-  status: 'pending' | 'completed';
+  status: 'pending' | 'completed' | 'declined';
   createdAt: string;
   submitters: SubmissionCardSubmitter[];
   ownerName: string;
   archivedAt?: string | null;
+  declinedAt?: string | null;
+  declineReason?: string | null;
 }
 
 function downloadLinkButton(href: string, extraClass = ''): string {
@@ -356,6 +362,9 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
   const submitters = card.submitters;
   const single = submitters.length === 1;
   const isCompleted = card.status === 'completed';
+  const isDeclined = card.status === 'declined';
+  const declineReason =
+    card.declineReason ?? submitters.find((submitter) => submitter.declineReason)?.declineReason ?? '';
   const latest = submitters
     .filter((s) => s.completedAt)
     .sort((a, b) => (a.completedAt! < b.completedAt! ? 1 : -1))[0];
@@ -379,7 +388,7 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
     const submitter = submitters[0]!;
     const action = submitter.completedAt
       ? `<div class="flex-1 min-w-0 md:flex-none"><div class="w-full md:w-fit">${downloadLinkButton(`/api/submissions/${card.id}/document`)}</div></div>`
-      : card.archivedAt
+      : card.archivedAt || submitter.status === 'declined' || isDeclined
         ? ''
         : `<div class="flex-1 min-w-0 md:flex-none">${copyLinkButton(`${origin}/sign/${submitter.token}`)}</div>`;
     return `<div class="bg-base-200 rounded-2xl flex flex-col lg:flex-row">
@@ -396,6 +405,7 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
           </span>
         </span>
       </div>
+      ${declineReason ? `<div class="mt-1 text-sm opacity-80 break-words"><span class="font-medium">${esc(t('decline_reason'))}:</span> <span class="whitespace-pre-wrap">${esc(declineReason)}</span></div>` : ''}
     </div>
     <div class="flex space-x-2 items-center z-[1]">
       ${action}
@@ -441,10 +451,15 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
             ? `<a href="/submissions/${esc(card.id)}" class="z-[1] tooltip tooltip-no-touch flex" data-tip="${esc(dateOrDash(latest?.completedAt ?? card.createdAt))}">
           <span class="badge ${submitterBadgeClass('completed')} md:w-32 bg-opacity-50 badge-lg uppercase text-sm max-sm:text-[13px] font-semibold">${esc(t('completed'))}</span>
         </a>`
-            : ''
+            : isDeclined
+              ? `<a href="/submissions/${esc(card.id)}" class="z-[1] tooltip tooltip-no-touch flex" data-tip="${esc(dateOrDash(card.declinedAt ?? card.createdAt))}">
+          <span class="badge badge-error md:w-32 bg-opacity-50 badge-lg uppercase text-sm max-sm:text-[13px] font-semibold">${esc(t('declined'))}</span>
+        </a>`
+              : ''
         }
-        <div class="w-full min-w-0 ${isCompleted ? 'space-y-1' : 'space-y-4'} md:space-y-0">${rows}</div>
+        <div class="w-full min-w-0 ${isCompleted || isDeclined ? 'space-y-1' : 'space-y-4'} md:space-y-0">${rows}</div>
       </div>
+      ${declineReason ? `<div class="mt-1 text-sm opacity-80 break-words"><span class="font-medium">${esc(t('decline_reason'))}:</span> <span class="whitespace-pre-wrap">${esc(declineReason)}</span></div>` : ''}
     </div>
     <div class="flex space-x-2 items-center z-[1]">
       ${isCompleted ? `<div class="flex-1 min-w-0 md:flex-none"><div class="w-full md:w-fit">${downloadLinkButton(`/api/submissions/${card.id}/document`, 'z-[1]')}</div></div>` : ''}
@@ -463,13 +478,14 @@ export function submissionsListBody(input: {
   statusFilter: string;
   origin: string;
   q?: string;
-  counts?: { all: number; pending: number; completed: number };
+  counts?: { all: number; pending: number; completed: number; declined: number };
   archived?: boolean;
 }): string {
   const tabs: Array<{ key: string; label: string; icon: string; count?: number }> = [
     { key: '', label: t('all'), icon: 'list', count: input.counts?.all },
     { key: 'pending', label: t('pending'), icon: 'clock', count: input.counts?.pending },
     { key: 'completed', label: t('completed'), icon: 'circle_check', count: input.counts?.completed },
+    { key: 'declined', label: t('declined'), icon: 'x_circle', count: input.counts?.declined },
   ];
   const tabHref = (key: string) => {
     const params = new URLSearchParams();
@@ -480,11 +496,11 @@ export function submissionsListBody(input: {
     return `/submissions${qs ? `?${qs}` : ''}`;
   };
   const tabsHtml = `<div class="flex items-center flex-col md:flex-row md:flex-wrap gap-2 mb-4">
-  <div class="flex items-center gap-2 w-full md:items-end md:w-fit">
+  <div class="grid grid-cols-2 gap-2 w-full md:flex md:items-end md:w-fit">
     ${tabs
       .map(
-        (tab) => `<a href="${esc(tabHref(tab.key))}" class="${input.statusFilter === tab.key ? 'border-neutral-700' : 'border-neutral-300'} flex h-10 px-2 py-1 text-sm md:text-lg items-center justify-center md:justify-between gap-1 border text-center text-neutral font-semibold rounded-xl flex-1 min-w-0 md:flex-none md:w-48 hover:border-neutral-700">
-      <div class="flex items-center space-x-1 min-w-0"><span class="hidden md:inline-flex">${svgIcon(tab.icon, 'w-5 h-5 flex-shrink-0')}</span><span class="font-normal truncate">${esc(tab.label)}</span></div>
+        (tab) => `<a href="${esc(tabHref(tab.key))}" class="${input.statusFilter === tab.key ? 'border-neutral-700' : 'border-neutral-300'} flex h-10 px-2 py-1 text-sm md:text-lg items-center justify-center md:justify-between gap-1 border text-center text-neutral font-semibold rounded-xl min-w-0 md:flex-none md:w-48 hover:border-neutral-700">
+      <div class="flex items-center space-x-1 min-w-0"><span class="hidden md:inline-flex">${svgIcon(tab.icon, 'w-5 h-5 flex-shrink-0')}</span><span class="font-normal whitespace-nowrap">${esc(tab.label)}</span></div>
       <div class="badge badge-neutral badge-outline font-medium ml-1 flex-shrink-0">${esc(tab.count ?? 0)}</div>
     </a>`,
       )
@@ -496,10 +512,10 @@ export function submissionsListBody(input: {
 </div>`;
 
   const cards = input.submissions.map((submission) => submissionCard(submission, input.origin)).join('\n');
-  return `<div class="group/header flex justify-between items-center w-full mb-4">
+  return `<div class="group/header flex flex-wrap gap-2 justify-between items-center w-full mb-4">
   <div class="flex items-center flex-grow min-w-0">
-    <div class="mr-2">${viewToggle('submissions')}</div>
-    <h1 class="text-2xl truncate md:text-3xl sm:text-4xl font-bold md:block">${input.archived ? esc(t('archived_submissions')) : esc(t('submissions'))}</h1>
+    <div class="mr-2 flex-none">${viewToggle('submissions')}</div>
+    <h1 class="text-xl sm:text-2xl md:text-3xl font-bold min-w-0 break-words md:truncate">${input.archived ? esc(t('archived_submissions')) : esc(t('submissions'))}</h1>
   </div>
   <div class="flex space-x-2 items-center">${uploadFormHeader()}</div>
 </div>
@@ -547,6 +563,7 @@ export function sendSubmissionBody(input: {
   template: TemplateDetail;
   preferences?: TemplatePreferences;
   values?: { message?: string; subject?: string; signingOrder?: string };
+  emailConfigured?: boolean;
 }): string {
   const roles = input.template.submitters;
   const prefs = input.preferences ?? input.template.preferences ?? {};
@@ -595,6 +612,17 @@ export function sendSubmissionBody(input: {
           <textarea name="message" id="send_message" rows="4" class="base-input" placeholder="${esc(prefs.message ?? '')}">${esc(input.values?.message ?? '')}</textarea>
         </div>
       </div>
+    </div>
+    <div class="form-control">
+      <label class="label cursor-pointer justify-start gap-2">
+        <input type="checkbox" name="send_email" value="1" class="base-checkbox" ${input.emailConfigured ? 'checked' : 'checked disabled'}>
+        <span>${esc(t('send_emails'))}</span>
+      </label>
+      ${
+        input.emailConfigured
+          ? `<p class="text-sm opacity-70 mt-1">Invitation emails with the signing link are sent automatically using the configured provider.</p>`
+          : `<p class="text-sm opacity-70 mt-1">Email is not configured yet — signing links can be copied from the submission page. <a href="/settings/email" class="link">Configure email settings</a></p>`
+      }
     </div>
     <div class="form-control">
       <button type="submit" class="base-button">${esc(t('send'))}</button>
@@ -782,7 +810,8 @@ export function submissionDetailBody(input: { detail: SubmissionDetail; origin: 
       const valuesCards = roleFields
         .map((field) => fieldValueCard(field, submitter.values[field.id], submitterTokenByAttachment))
         .join('');
-      const pending = submitter.status !== 'completed';
+      const declined = submitter.status === 'declined';
+      const pending = submitter.status !== 'completed' && !declined;
       const signLink = `${origin}/sign/${submitter.token}`;
       return `<div class="sticky -top-1 bg-base-100 pt-1 -mt-1">
   <div class="group border border-base-300 rounded-md px-2 py-1 mb-1">
@@ -799,9 +828,20 @@ export function submissionDetailBody(input: { detail: SubmissionDetail; origin: 
       <span class="truncate">${
         submitter.completedAt
           ? `${esc(t('signed_on_time', { time: formatLongDate(submitter.completedAt) }))}`
-          : esc(t('not_completed_yet'))
+          : declined
+            ? esc(
+                submitter.declinedAt
+                  ? t('declined_on_time', { time: formatLongDate(submitter.declinedAt) })
+                  : t('declined'),
+              )
+            : esc(t('not_completed_yet'))
       }</span>
     </div>
+    ${
+      declined && submitter.declineReason
+        ? `<div class="mt-1 text-sm"><span class="font-medium">${esc(t('decline_reason'))}:</span> <span class="whitespace-pre-wrap break-words">${esc(submitter.declineReason)}</span></div>`
+        : ''
+    }
     ${
       pending
         ? `<div class="mt-2 mb-1">
@@ -826,7 +866,10 @@ export function submissionDetailBody(input: { detail: SubmissionDetail; origin: 
     })
     .join('\n');
 
-  const firstPending = detail.submitters.find((submitter) => submitter.status !== 'completed');
+  const firstPending = detail.submitters.find(
+    (submitter) => submitter.status === 'pending' || submitter.status === 'opened',
+  );
+  const decliner = detail.submitters.find((submitter) => submitter.status === 'declined');
   const topActions = detail.hasSignedPdf
     ? `<a href="/api/submissions/${esc(detail.id)}/document" class="base-button" download aria-label="${esc(t('download'))}">
   <span class="flex items-center justify-center space-x-2">${svgIcon('download', 'w-6 h-6')}<span class="hidden md:inline">${esc(t('download'))}</span></span>
@@ -857,6 +900,23 @@ export function submissionDetailBody(input: { detail: SubmissionDetail; origin: 
     </a>
     <div class="flex items-center gap-3">${topActions}</div>
   </div>
+  ${
+    detail.status === 'declined'
+      ? `<div class="alert alert-error mx-4 mb-4" role="status">
+    <div>
+      <div class="font-semibold">${esc(t('declined'))}${decliner ? ` — ${esc(decliner.roleName)}: ${esc(decliner.name)}` : ''}</div>
+      <div class="text-sm">${
+        detail.declinedAt ? esc(t('declined_on_time', { time: formatLongDate(detail.declinedAt) })) : ''
+      }</div>
+      ${
+        detail.declineReason
+          ? `<div class="text-sm mt-1"><span class="font-medium">${esc(t('decline_reason'))}:</span> <span class="whitespace-pre-wrap break-words">${esc(detail.declineReason)}</span></div>`
+          : ''
+      }
+    </div>
+  </div>`
+      : ''
+  }
   <div class="flex flex-col lg:flex-row lg:gap-4">
     <div id="document_view" class="w-full min-w-0 overflow-y-auto overflow-x-hidden mt-0.5 pt-0.5" tabindex="0">
       <div class="pr-3.5 pl-0.5 max-md:pr-4 max-md:pl-0">
@@ -921,6 +981,14 @@ export function signerBody(input: SignerShellInput): string {
       <header id="signing_form_header" class="sticky min-[1230px]:static top-0 z-50 bg-base-100 py-2 px-2 flex items-center md:-mx-[8px]" style="margin-bottom: -16px">
         <h1 class="text-xl md:text-2xl font-medium focus:text-clip" style="width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(input.submissionName)}</h1>
         <div class="flex items-center gap-2 group" style="margin-left: 20px; flex-shrink: 0">
+          ${
+            input.dryRun
+              ? ''
+              : `<button id="decline_button" type="button" data-decline-open class="btn btn-sm md:!px-5 px-2" aria-label="${esc(t('decline'))}">
+            <span class="hidden md:inline">${esc(t('decline'))}</span>
+            <span class="inline md:hidden">${svgIcon('x', 'w-5 h-5')}</span>
+          </button>`
+          }
           <span id="complete_button_container" class="peer contents"></span>
         </div>
       </header>
@@ -961,7 +1029,57 @@ export function signerBody(input: SignerShellInput): string {
       ></submission-form>
     </div>
   </div>
-</div>`;
+</div>
+${
+  input.dryRun
+    ? ''
+    : `<dialog id="decline_modal" class="modal items-start overflow-y-auto" aria-labelledby="decline_modal_title">
+  <div class="modal-box pt-4 pb-6 px-6 mt-20 max-h-none">
+    <div class="flex justify-between items-center border-b pb-2 mb-2 font-medium">
+      <span id="decline_modal_title">${esc(t('decline'))}</span>
+      <form method="dialog">
+        <button class="text-xl cursor-pointer w-6 h-6" aria-label="${esc(t('close'))}">&times;</button>
+      </form>
+    </div>
+    <form method="post" action="/sign/${esc(input.token)}/decline">
+      <div class="form-control mt-4">
+        <label class="label justify-center" for="decline_reason_input">${esc(t('notify_the_sender_with_the_reason_you_declined'))}</label>
+        <textarea name="reason" id="decline_reason_input" class="base-input w-full py-2 h-40" dir="auto" placeholder="${esc(t('provide_a_reason'))}" style="height: 200px" rows="10"></textarea>
+      </div>
+      <div class="form-control mt-4">
+        <button type="submit" class="base-button">${esc(t('decline'))}</button>
+      </div>
+    </form>
+  </div>
+  <form method="dialog" class="modal-backdrop">
+    <button aria-label="${esc(t('close'))}"></button>
+  </form>
+</dialog>`
+}`;
+}
+
+export function declinedBody(input: { submissionName: string; declinedAt: string | null }): string {
+  return `<div class="max-w-md mx-auto px-2 mt-12 mb-4">
+  <div class="space-y-6 mx-auto">
+    <div class="space-y-6">
+      <div class="flex items-center justify-center">${docusealBanner()}</div>
+      <div class="flex items-center bg-base-200 rounded-xl p-4 mb-4">
+        <div class="flex items-center">
+          <div class="mr-3">${svgIcon('writing_sign', 'w-10 h-10')}</div>
+          <div dir="auto">
+            <p class="text-lg font-bold mb-1">${esc(input.submissionName)}</p>
+            <p class="text-sm">${
+              input.declinedAt
+                ? t('form_has_been_declined_on_html', { time: formatLongDate(input.declinedAt) })
+                : esc(t('form_has_been_declined'))
+            }</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+${poweredBy('/start')}`;
 }
 
 export function awaitingBody(input: { submissionName: string }): string {
@@ -1146,6 +1264,7 @@ export function settingsNav(active: string): string {
       <li class="menu-title py-0 !bg-transparent"><span class="!bg-transparent">${esc(t('settings'))}</span></li>
       <li></li>
       ${item('/settings/profile', t('profile'), 'profile')}
+      ${item('/settings/email', t('email'), 'email')}
       ${item('/settings/api', 'API', 'api')}
       ${item('/settings/webhooks', 'Webhooks', 'webhooks')}
       ${item('/settings/users', t('users'), 'users')}
@@ -1305,6 +1424,131 @@ export function settingsApiBody(input: {
         <div class="collapse-content">
           <p class="opacity-80">Templates and submissions accept the same <code>X-Auth-Token</code> header. Create a submission with <code>POST /api/submissions</code>, list templates with <code>GET /api/templates</code>, and fetch a signer with <code>GET /api/submitters/:id</code>.</p>
         </div>
+      </div>
+    </div>
+  </div>
+</div>`;
+}
+
+export interface EmailSettingsView {
+  provider: string;
+  fromEmail: string;
+  fromName: string;
+  apiKeyMasked: string | null;
+  mailgunDomain: string;
+  mailgunRegion: string;
+  webhookUrl: string;
+  webhookAuthMasked: string | null;
+}
+
+const EMAIL_PROVIDER_LABELS: Record<string, string> = {
+  resend: 'Resend API',
+  postmark: 'Postmark API',
+  mailgun: 'Mailgun API',
+  webhook: 'Custom Webhook / HTTP relay',
+  cloudflare: 'Cloudflare Email Sending (send_email binding)',
+};
+
+export function settingsEmailBody(input: {
+  settings: EmailSettingsView | null;
+  providers: readonly string[];
+  hasCloudflareBinding: boolean;
+}): string {
+  const s = input.settings;
+  const providerOptions = input.providers
+    .map(
+      (provider) =>
+        `<option value="${esc(provider)}" ${s?.provider === provider ? 'selected' : ''}>${esc(EMAIL_PROVIDER_LABELS[provider] ?? provider)}</option>`,
+    )
+    .join('\n        ');
+  const apiKeyPlaceholder = s?.apiKeyMasked
+    ? `Stored: ${s.apiKeyMasked} — leave blank to keep`
+    : 'Paste your API key / server token';
+  const webhookAuthPlaceholder = s?.webhookAuthMasked
+    ? `Stored: ${s.webhookAuthMasked} — leave blank to keep`
+    : 'Optional Authorization header value';
+  return `<div class="flex flex-wrap space-y-4 md:flex-nowrap md:space-y-0 md:space-x-10">
+  ${settingsNav('email')}
+  <div class="flex-grow min-w-0 max-w-3xl">
+    <h1 class="text-3xl md:text-4xl font-bold mb-4">${esc(t('email'))}</h1>
+    <p class="opacity-80 mb-4">Configure how DocuSeal Cloud sends signing invitations, completion notifications and decline notifications. When no provider is configured, signing links are shared manually by copying them.</p>
+    ${
+      s
+        ? `<div class="alert mb-4"><span>${esc(t('email_has_been_sent'))} Provider: ${esc(EMAIL_PROVIDER_LABELS[s.provider] ?? s.provider)} — From: ${esc(s.fromEmail)}</span></div>`
+        : `<div class="alert mb-4"><span>Email is not configured yet. Signing links can be copied manually from the submission page.</span></div>`
+    }
+    <div class="card bg-base-200">
+      <div class="card-body p-6">
+        <h2 class="text-xl font-semibold">Email provider</h2>
+        <form method="post" action="/settings/email" autocomplete="off" class="space-y-4 mt-2">
+          <div class="form-control">
+            <label for="email_provider" class="label">Provider</label>
+            <select name="provider" id="email_provider" class="base-select" required>
+        ${providerOptions}
+            </select>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div class="form-control">
+              <label for="email_from_email" class="label">From email</label>
+              <input type="email" name="from_email" id="email_from_email" class="base-input" required value="${esc(s?.fromEmail ?? '')}" placeholder="notifications@example.com">
+            </div>
+            <div class="form-control">
+              <label for="email_from_name" class="label">From name <span class="opacity-60">(optional)</span></label>
+              <input type="text" name="from_name" id="email_from_name" class="base-input" value="${esc(s?.fromName ?? '')}" placeholder="DocuSeal">
+            </div>
+          </div>
+          <div class="form-control">
+            <label for="email_api_key" class="label">API key / server token</label>
+            <input type="password" name="api_key" id="email_api_key" class="base-input" autocomplete="new-password" placeholder="${esc(apiKeyPlaceholder)}">
+            <p class="text-sm opacity-70 mt-1">Used by Resend, Postmark and Mailgun. ${s?.apiKeyMasked ? `Currently stored: ${esc(s.apiKeyMasked)} — leave blank to keep it.` : 'Not set.'}</p>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div class="form-control">
+              <label for="email_mailgun_domain" class="label">Mailgun domain <span class="opacity-60">(Mailgun only)</span></label>
+              <input type="text" name="mailgun_domain" id="email_mailgun_domain" class="base-input" value="${esc(s?.mailgunDomain ?? '')}" placeholder="mg.example.com">
+            </div>
+            <div class="form-control">
+              <label for="email_mailgun_region" class="label">Mailgun region</label>
+              <select name="mailgun_region" id="email_mailgun_region" class="base-select">
+                <option value="us" ${s?.mailgunRegion !== 'eu' ? 'selected' : ''}>US (api.mailgun.net)</option>
+                <option value="eu" ${s?.mailgunRegion === 'eu' ? 'selected' : ''}>EU (api.eu.mailgun.net)</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-control">
+            <label for="email_webhook_url" class="label">Webhook relay URL <span class="opacity-60">(Custom webhook only)</span></label>
+            <input type="url" name="webhook_url" id="email_webhook_url" class="base-input" value="${esc(s?.webhookUrl ?? '')}" placeholder="https://relay.example.com/send">
+            <p class="text-sm opacity-70 mt-1">Receives a JSON POST with <code>to</code>, <code>from</code>, <code>subject</code>, <code>text</code> and <code>html</code>.</p>
+          </div>
+          <div class="form-control">
+            <label for="email_webhook_auth" class="label">Webhook Authorization header <span class="opacity-60">(optional)</span></label>
+            <input type="password" name="webhook_auth" id="email_webhook_auth" class="base-input" autocomplete="new-password" placeholder="${esc(webhookAuthPlaceholder)}">
+            <p class="text-sm opacity-70 mt-1">${s?.webhookAuthMasked ? `Currently stored: ${esc(s.webhookAuthMasked)} — leave blank to keep it.` : 'Sent verbatim when it contains a space, otherwise as <code>Bearer &lt;value&gt;</code>.'}</p>
+          </div>
+          <div class="form-control pt-2">
+            <button type="submit" class="base-button">${esc(t('save'))}</button>
+          </div>
+        </form>
+        <p class="text-sm opacity-70 mt-3">${
+          input.hasCloudflareBinding
+            ? 'Cloudflare Email Sending is available through the Worker send_email binding.'
+            : 'Cloudflare Email Sending is not available on this Worker (no send_email binding is configured).'
+        }</p>
+      </div>
+    </div>
+    <div class="card bg-base-200 mt-6">
+      <div class="card-body p-6">
+        <h2 class="text-xl font-semibold">Send test email</h2>
+        <p class="text-sm opacity-80">Sends a real test message through the saved provider configuration and reports the provider response.</p>
+        <form method="post" action="/settings/email/test" class="mt-2 space-y-4">
+          <div class="form-control">
+            <label for="test_email_to" class="label">To</label>
+            <input type="email" name="to" id="test_email_to" class="base-input" required placeholder="you@example.com">
+          </div>
+          <div class="form-control">
+            <button type="submit" class="white-button justify-center">Send test email</button>
+          </div>
+        </form>
       </div>
     </div>
   </div>

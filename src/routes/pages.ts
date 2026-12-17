@@ -25,7 +25,18 @@ import { clientMeta, type AppBindings } from '../http';
 import { base64Encode, newId, nowIso, randomToken, safeJsonParse } from '../lib';
 import { signerFieldsFor, isSubmitterAllowedToSign, submitSignerValues } from '../signing';
 import { createSubmission } from '../submission-create';
-import { trySendSigningEmail } from '../email';
+import { declineSubmitter } from '../decline';
+import {
+  EMAIL_PROVIDERS,
+  decryptSecret,
+  isEmailConfigured,
+  loadEmailSettingsRow,
+  maskSecret,
+  saveEmailSettings,
+  sendTestEmail,
+  trySendSigningEmail,
+  type EmailProvider,
+} from '../email';
 import { deleteSubmissionCascade, deleteTemplateCascade } from '../maintenance';
 import { createApiToken, getApiTokenRow, maskApiToken } from '../api-tokens';
 import {
@@ -63,10 +74,13 @@ import {
   awaitingBody,
   builderShellBody,
   completedBody,
+  declinedBody,
   loginBody,
   sendSubmissionBody,
   setupBody,
   settingsApiBody,
+  settingsEmailBody,
+  type EmailSettingsView,
   settingsProfileBody,
   settingsUsersBody,
   settingsWebhooksBody,
@@ -127,6 +141,11 @@ async function readUrlEncoded(c: { req: { text: () => Promise<string> } }): Prom
 function redirectNotice(path: string, notice: string): Response {
   const sep = path.includes('?') ? '&' : '?';
   return new Response(null, { status: 303, headers: { Location: `${path}${sep}notice=${encodeURIComponent(notice)}` } });
+}
+
+function redirectError(path: string, error: string): Response {
+  const sep = path.includes('?') ? '&' : '?';
+  return new Response(null, { status: 303, headers: { Location: `${path}${sep}error=${encodeURIComponent(error)}` } });
 }
 
 /* ------------------------------------------------------------------ */
@@ -643,7 +662,11 @@ pageRoutes.get('/templates/:id/submissions/new', async (c) => {
       title: AUTH_PAGE_TITLE,
       user,
       path: '/submissions',
-      body: sendSubmissionBody({ template: loaded.detail, preferences: loaded.detail.preferences }),
+      body: sendSubmissionBody({
+        template: loaded.detail,
+        preferences: loaded.detail.preferences,
+        emailConfigured: await isEmailConfigured(c.env),
+      }),
     }),
   );
 });
@@ -691,6 +714,8 @@ pageRoutes.post('/templates/:id/submissions', async (c) => {
   const subject = (form.get('subject') ?? '').trim().slice(0, 200);
   const message = (form.get('message') ?? '').trim().slice(0, 4000);
   const signingOrder = form.get('signing_order') === 'preserved' ? 'preserved' : 'any';
+  const emailConfigured = await isEmailConfigured(c.env);
+  const sendEmail = emailConfigured && form.has('send_email');
 
   if (orderedGroups.some((group) => group.some((submitter) => submitter.name.length === 0))) {
     return c.html(
@@ -702,6 +727,7 @@ pageRoutes.post('/templates/:id/submissions', async (c) => {
           template: loaded.detail,
           preferences: loaded.detail.preferences,
           values: { message, subject, signingOrder },
+          emailConfigured,
         }),
         flash: { type: 'alert', message: 'Enter a name for every signer.' },
       }),
@@ -716,6 +742,7 @@ pageRoutes.post('/templates/:id/submissions', async (c) => {
       submitters: group,
       origin: new URL(c.req.url).origin,
       preferences: { signingOrder, subject: subject || undefined, message: message || undefined },
+      sendEmail,
       ...clientMeta(c),
       waitUntil: waitUntilOf(c),
     });
@@ -729,6 +756,7 @@ pageRoutes.post('/templates/:id/submissions', async (c) => {
             template: loaded.detail,
             preferences: loaded.detail.preferences,
             values: { message, subject, signingOrder },
+            emailConfigured,
           }),
           flash: { type: 'alert', message: created.message },
         }),
@@ -750,7 +778,9 @@ pageRoutes.get('/submissions/new', async (c) => {
 });
 
 async function renderSubmissionsList(c: Context<AppBindings>, user: NonNullable<Awaited<ReturnType<typeof getSessionUser>>>) {
-  const statusFilter = c.req.query('status') === 'pending' || c.req.query('status') === 'completed' ? c.req.query('status')! : '';
+  const statusParam = c.req.query('status');
+  const statusFilter =
+    statusParam === 'pending' || statusParam === 'completed' || statusParam === 'declined' ? statusParam : '';
   const archived = c.req.query('archived') === '1';
   const q = (c.req.query('q') ?? '').trim().slice(0, 100);
   const archivedClause = archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL';
@@ -758,9 +788,10 @@ async function renderSubmissionsList(c: Context<AppBindings>, user: NonNullable<
   const countRows = await c.env.DB.prepare(
     `SELECT COUNT(*) AS total,
             SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
-            SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed
+            SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+            SUM(CASE WHEN status = 'declined' THEN 1 ELSE 0 END) AS declined
        FROM submissions WHERE ${archivedClause}`,
-  ).first<{ total: number; pending: number | null; completed: number | null }>();
+  ).first<{ total: number; pending: number | null; completed: number | null; declined: number | null }>();
 
   const clauses: string[] = [archivedClause];
   const params: unknown[] = [];
@@ -798,6 +829,8 @@ async function renderSubmissionsList(c: Context<AppBindings>, user: NonNullable<
         token: submitter.token,
         openedAt: submitter.opened_at,
         completedAt: submitter.completed_at,
+        declinedAt: submitter.declined_at ?? null,
+        declineReason: submitter.decline_reason ?? null,
       });
       submittersBySubmission.set(submitter.submission_id, list);
     }
@@ -813,6 +846,8 @@ async function renderSubmissionsList(c: Context<AppBindings>, user: NonNullable<
     submitters: submittersBySubmission.get(row.id) ?? [],
     ownerName: user.name,
     archivedAt: row.archived_at ?? null,
+    declinedAt: row.declined_at ?? null,
+    declineReason: row.decline_reason ?? null,
   }));
 
   return c.html(
@@ -830,6 +865,7 @@ async function renderSubmissionsList(c: Context<AppBindings>, user: NonNullable<
           all: countRows?.total ?? 0,
           pending: countRows?.pending ?? 0,
           completed: countRows?.completed ?? 0,
+          declined: countRows?.declined ?? 0,
         },
       }),
       flash: queryFlash(c),
@@ -911,11 +947,14 @@ pageRoutes.post('/submissions/:id/submitters/:sid/resend', async (c) => {
     });
   }
   const origin = new URL(c.req.url).origin;
+  const preferences = safeJsonParse<TemplatePreferences>(bundle.submission.preferences_json ?? '{}', {});
   const emailStatus = await trySendSigningEmail(c.env, {
     to: submitter.email,
     signerName: submitter.name,
     submissionName: bundle.submission.name,
     url: `${origin}/sign/${submitter.token}`,
+    subject: preferences.subject,
+    message: preferences.message,
   });
   await insertAudit(c.env, {
     submissionId: id,
@@ -924,7 +963,9 @@ pageRoutes.post('/submissions/:id/submitters/:sid/resend', async (c) => {
     detail:
       emailStatus === 'sent'
         ? `${submitter.role_name}: Signing link re-sent to ${submitter.email}`
-        : `${submitter.role_name}: Email is not configured — share the signing link manually`,
+        : emailStatus === 'failed'
+          ? `${submitter.role_name}: Email re-send to ${submitter.email} failed — check Settings → Email`
+          : `${submitter.role_name}: Email is not configured — share the signing link manually`,
     ...clientMeta(c),
   });
   return new Response(null, {
@@ -933,7 +974,9 @@ pageRoutes.post('/submissions/:id/submitters/:sid/resend', async (c) => {
       Location:
         emailStatus === 'sent'
           ? `/submissions/${id}?notice=${encodeURIComponent('Email has been sent.')}`
-          : `/submissions/${id}?error=${encodeURIComponent('Email is not configured — copy the signing link instead.')}`,
+          : emailStatus === 'failed'
+            ? `/submissions/${id}?error=${encodeURIComponent('Email could not be sent — check Settings → Email.')}`
+            : `/submissions/${id}?error=${encodeURIComponent('Email is not configured — copy the signing link instead.')}`,
     },
   });
 });
@@ -1014,6 +1057,41 @@ function completedPageResponse(
   );
 }
 
+function declinedPageResponse(
+  c: Context<AppBindings>,
+  submission: SubmissionRow,
+  submitter: SubmitterRow,
+): Response {
+  return c.html(
+    formPage({
+      title: submission.name,
+      body: declinedBody({
+        submissionName: submission.name,
+        declinedAt: submission.declined_at ?? submitter.declined_at ?? null,
+      }),
+    }),
+  );
+}
+
+pageRoutes.post('/sign/:token/decline', async (c) => {
+  const token = c.req.param('token');
+  const loaded = await loadSignerByToken(c.env, token);
+  if (!loaded) return c.html(notFoundPage(), 404);
+  const form = await readUrlEncoded(c);
+  const reason = form.get('reason') ?? '';
+  const { ip, userAgent } = clientMeta(c);
+  await declineSubmitter(c.env, {
+    submission: loaded.submission,
+    submitter: loaded.submitter,
+    reason,
+    ip,
+    userAgent,
+    origin: new URL(c.req.url).origin,
+    waitUntil: waitUntilOf(c),
+  });
+  return c.redirect(`/sign/${token}`, 303);
+});
+
 pageRoutes.get('/sign/:token', async (c) => {
   const token = c.req.param('token');
   const loaded = await loadSignerByToken(c.env, token);
@@ -1023,6 +1101,9 @@ pageRoutes.get('/sign/:token', async (c) => {
 
   if (submitter.status === 'completed') {
     return completedPageResponse(c, token, submission, submitter);
+  }
+  if (submitter.status === 'declined' || submission.status === 'declined') {
+    return declinedPageResponse(c, submission, submitter);
   }
 
   submitter = await markSignerOpened(c, submission, submitter);
@@ -1154,6 +1235,9 @@ pageRoutes.post('/s/:token', async (c) => {
   if (!loaded) return c.json({ error: 'This signing link is invalid' }, 404);
   const { submission, submitter } = loaded;
   if (submitter.status === 'completed') return c.json({ error: 'You have already submitted this document.' }, 409);
+  if (submitter.status === 'declined' || submission.status === 'declined') {
+    return c.json({ error: 'Form has been declined.' }, 409);
+  }
 
   let form: FormData;
   try {
@@ -1586,6 +1670,77 @@ pageRoutes.post('/settings/webhooks/:id/delete', async (c) => {
   await c.env.DB.prepare('DELETE FROM webhook_events WHERE webhook_id = ?').bind(c.req.param('id')).run();
   await c.env.DB.prepare('DELETE FROM webhook_urls WHERE id = ?').bind(c.req.param('id')).run();
   return redirectNotice('/settings/webhooks', 'Webhook URL has been deleted.');
+});
+
+async function renderSettingsEmail(c: Context<AppBindings>): Promise<Response> {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const row = await loadEmailSettingsRow(c.env);
+  let settings: EmailSettingsView | null = null;
+  if (row) {
+    const apiKey = await decryptSecret(c.env, row.api_key).catch(() => null);
+    const webhookAuth = await decryptSecret(c.env, row.webhook_auth).catch(() => null);
+    settings = {
+      provider: row.provider,
+      fromEmail: row.from_email,
+      fromName: row.from_name ?? '',
+      apiKeyMasked: maskSecret(apiKey),
+      mailgunDomain: row.mailgun_domain ?? '',
+      mailgunRegion: row.mailgun_region ?? 'us',
+      webhookUrl: row.webhook_url ?? '',
+      webhookAuthMasked: maskSecret(webhookAuth),
+    };
+  }
+  return c.html(
+    standardPage({
+      title: 'DocuSeal - Email',
+      user,
+      path: '/settings/email',
+      body: settingsEmailBody({
+        settings,
+        providers: EMAIL_PROVIDERS.filter((provider) => provider !== 'cloudflare' || Boolean(c.env.SEND_EMAIL)),
+        hasCloudflareBinding: Boolean(c.env.SEND_EMAIL),
+      }),
+      flash: queryFlash(c),
+    }),
+  );
+}
+
+pageRoutes.get('/settings/email', async (c) => renderSettingsEmail(c));
+
+pageRoutes.post('/settings/email', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const form = await readUrlEncoded(c);
+  const providerRaw = form.get('provider') ?? '';
+  const provider = EMAIL_PROVIDERS.find((candidate) => candidate === providerRaw);
+  if (!provider) return redirectError('/settings/email', 'Choose an email provider.');
+  const result = await saveEmailSettings(c.env, {
+    provider: provider as EmailProvider,
+    fromEmail: form.get('from_email') ?? '',
+    fromName: form.get('from_name') ?? '',
+    apiKey: form.get('api_key') ?? '',
+    mailgunDomain: form.get('mailgun_domain') ?? '',
+    mailgunRegion: form.get('mailgun_region') ?? '',
+    webhookUrl: form.get('webhook_url') ?? '',
+    webhookAuth: form.get('webhook_auth') ?? '',
+  });
+  if (!result.ok) return redirectError('/settings/email', result.message);
+  return redirectNotice('/settings/email', 'Email settings have been saved.');
+});
+
+pageRoutes.post('/settings/email/test', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) return c.redirect('/login', 302);
+  const form = await readUrlEncoded(c);
+  const to = (form.get('to') ?? '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) return redirectError('/settings/email', 'Enter a valid email address for the test.');
+  const result = await sendTestEmail(c.env, to);
+  if (result.status === 'sent') return redirectNotice('/settings/email', `Test email sent to ${to}.`);
+  if (result.status === 'not_configured') {
+    return redirectError('/settings/email', result.error ?? 'Email is not configured yet. Save a provider first.');
+  }
+  return redirectError('/settings/email', `Test email failed: ${result.error ?? 'unknown provider error'}`);
 });
 
 pageRoutes.get('/settings/users', async (c) => {

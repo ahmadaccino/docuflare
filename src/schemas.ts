@@ -69,6 +69,10 @@ export const signSubmitSchema = z.object({
   values: z.record(z.string(), fieldValueSchema),
 });
 
+export const signDeclineSchema = z.object({
+  reason: z.string().max(2000).optional().default(''),
+});
+
 export const submissionCreateSchema = z.object({
   templateId: z.string().min(1).max(64),
   name: z.string().trim().max(160).optional(),

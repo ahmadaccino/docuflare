@@ -64,6 +64,18 @@ class SubmissionFormElement extends HTMLElement {
   }
 }
 
+
+// Signer decline modal (server-rendered glue for the upstream decline flow; the copied
+// submission_form Vue app does not render a decline control under this port's props).
+document.addEventListener('click', (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  const opener = target ? target.closest('[data-decline-open]') : null;
+  if (!opener) return;
+  event.preventDefault();
+  const dialog = document.getElementById('decline_modal');
+  if (dialog instanceof HTMLDialogElement && !dialog.open) dialog.showModal();
+});
+
 if (!window.customElements.get('submission-form')) {
   window.customElements.define('submission-form', SubmissionFormElement);
 }

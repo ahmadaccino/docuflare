@@ -2,7 +2,8 @@ import { Hono } from 'hono';
 import type { FieldValues, SignPageData } from '@shared/types';
 import { clientMeta, fail, zodMessage, type AppBindings } from '../http';
 import { nowIso, safeJsonParse } from '../lib';
-import { signSubmitSchema } from '../schemas';
+import { signDeclineSchema, signSubmitSchema } from '../schemas';
+import { declineSubmitter } from '../decline';
 import { submitSignerValues } from '../signing';
 import {
   documentsMeta,
@@ -47,6 +48,8 @@ signRoutes.get('/:token', async (c) => {
       name: submission.name,
       status: submission.status,
       completedAt: submission.completed_at,
+      declinedAt: submission.declined_at ?? null,
+      declineReason: submission.decline_reason ?? null,
     },
     submitter: {
       id: submitter.id,
@@ -55,6 +58,8 @@ signRoutes.get('/:token', async (c) => {
       email: submitter.email,
       status: submitter.status,
       completedAt: submitter.completed_at,
+      declinedAt: submitter.declined_at ?? null,
+      declineReason: submitter.decline_reason ?? null,
     },
     documents: documentsMeta(submission),
     fields: submissionFields(submission).filter((field) => field.submitterId === submitter.template_submitter_id),
@@ -111,6 +116,9 @@ signRoutes.post('/:token/submit', async (c) => {
   if (submitter.status === 'completed') {
     return fail(c, 409, 'already_completed', 'You have already submitted this document.');
   }
+  if (submitter.status === 'declined' || submission.status === 'declined') {
+    return fail(c, 409, 'declined', 'Form has been declined.');
+  }
   if (submission.status === 'completed') {
     return fail(c, 409, 'already_completed', 'This document has already been completed.');
   }
@@ -125,6 +133,7 @@ signRoutes.post('/:token/submit', async (c) => {
     values: parsed.data.values,
     ip,
     userAgent,
+    origin: new URL(c.req.url).origin,
   });
   if (!result.ok) {
     return fail(c, result.status, result.error, result.message);
@@ -134,6 +143,24 @@ signRoutes.post('/:token/submit', async (c) => {
     submissionCompleted: result.submissionCompleted,
     downloadUrl: result.downloadUrl,
   });
+});
+
+signRoutes.post('/:token/decline', async (c) => {
+  const loaded = await loadSigner(c.env, c.req.param('token'));
+  if (!loaded) return fail(c, 404, 'not_found', 'This signing link is invalid');
+  const parsed = signDeclineSchema.safeParse(await c.req.json().catch(() => ({})));
+  if (!parsed.success) return fail(c, 400, 'validation_error', zodMessage(parsed.error));
+  const { ip, userAgent } = clientMeta(c);
+  const result = await declineSubmitter(c.env, {
+    submission: loaded.submission,
+    submitter: loaded.submitter,
+    reason: parsed.data.reason,
+    ip,
+    userAgent,
+    origin: new URL(c.req.url).origin,
+  });
+  if (!result.ok) return fail(c, result.status, result.error, result.message);
+  return c.json({ ok: true, status: 'declined', decline_reason: parsed.data.reason.trim() || null });
 });
 
 signRoutes.get('/:token/document/final', async (c) => {
