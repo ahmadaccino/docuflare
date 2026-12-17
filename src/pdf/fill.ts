@@ -136,6 +136,75 @@ function boxFor(page: PDFPage, area: FieldArea): Box {
   };
 }
 
+export interface CellsCharLayout {
+  char: string;
+  /** Left edge of the cell holding this character. */
+  cellX: number;
+  /** Draw x for the glyph (centered within its cell like upstream). */
+  x: number;
+  /** Baseline y. */
+  y: number;
+  size: number;
+  cellWidth: number;
+}
+
+/**
+ * Upstream `GenerateResultAttachments` cells semantics: characters are drawn left-to-right in a
+ * single row (never wrapped), one cell per character, at x = area.x + cell_width * index (or from
+ * the right edge when right-aligned). The cell width grows to the widest glyph; the font shrinks
+ * (÷1.4 then ÷1.9) only when no explicit font size preference is set and a glyph is taller than
+ * the field. A partial trailing cell (cells max length rounds up) simply extends past area.w.
+ */
+export function layoutCells(input: {
+  text: string;
+  box: Box;
+  /** Cell width in PDF points (area.cellW * page width). */
+  cellWidth: number;
+  fontSize: number;
+  font: PDFFont;
+  align?: 'left' | 'center' | 'right';
+  valign?: 'top' | 'center' | 'bottom';
+  hasFixedFontSize?: boolean;
+}): CellsCharLayout[] {
+  const safe = sanitizeForWinAnsi(input.text);
+  if (!safe) return [];
+  const chars = safe.split('');
+  const ordered = input.align === 'right' ? [...chars].reverse() : chars;
+  let size = input.fontSize > 0 ? input.fontSize : 8;
+  const baseSize = size;
+  if (!input.hasFixedFontSize) {
+    if (input.font.heightAtSize(size) > input.box.h) size = Math.max(3, Math.floor(baseSize / 1.4));
+    if (input.font.heightAtSize(size) > input.box.h) size = Math.max(2, Math.floor(baseSize / 1.9));
+  }
+  const lineHeight = size * 1.25;
+  let top: number;
+  if (input.valign === 'top') top = input.box.top - 1;
+  else if (input.valign === 'bottom') top = input.box.yBottom + 1 + lineHeight;
+  else top = input.box.top - (input.box.h - lineHeight) / 2;
+  const y = top - size * 0.82;
+
+  let currentCellWidth = input.cellWidth;
+  const out: CellsCharLayout[] = [];
+  ordered.forEach((char, index) => {
+    if (!char.trim()) return;
+    const charWidth = input.font.widthOfTextAtSize(char, size);
+    currentCellWidth = Math.max(currentCellWidth, charWidth);
+    const cellX =
+      input.align === 'right'
+        ? input.box.x + input.box.w - currentCellWidth * (index + 1)
+        : input.box.x + currentCellWidth * index;
+    out.push({
+      char,
+      cellX,
+      x: cellX + (currentCellWidth - charWidth) / 2,
+      y,
+      size,
+      cellWidth: currentCellWidth,
+    });
+  });
+  return out;
+}
+
 function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
   const paragraphs = text.split('\n');
   const lines: string[] = [];
@@ -415,30 +484,31 @@ async function drawField(
     const raw = value.text ?? '';
     if (!raw) return;
     const masked = applyMask(raw, preferences.mask);
-    // Draw each character in its own cell when cellW is available, otherwise a fitted string.
+    // Draw each character in its own cell when cellW is available (upstream single-row layout),
+    // otherwise a fitted string.
     const cellW = area.cellW && area.cellW > 0 ? area.cellW * page.getSize().width : 0;
     if (cellW > 0) {
       const pageMin = Math.min(page.getSize().width, page.getSize().height);
-      let size = prefsFontSize ?? Math.round((pageMin / 595) * 11);
-      const chars = masked.split('');
-      const perRow = Math.max(1, Math.floor(box.w / cellW));
-      const rowHeight = box.h / Math.max(1, Math.ceil(chars.length / perRow));
-      while (size > 4 && font.heightAtSize(size) > rowHeight + 1) size = Math.floor(size / 1.2);
-      chars.forEach((ch, index) => {
-        if (!ch.trim()) return;
-        const row = Math.floor(index / perRow);
-        const col = index % perRow;
-        const cellX = box.x + col * cellW;
-        const cellTop = box.top - row * rowHeight;
-        const w = font.widthOfTextAtSize(ch, size);
-        page.drawText(ch, {
-          x: cellX + (cellW - w) / 2,
-          y: cellTop - (rowHeight + size * 0.7) / 2,
-          size,
+      const fontSize = prefsFontSize ?? Math.round((pageMin / 595) * 11);
+      const chars = layoutCells({
+        text: masked,
+        box,
+        cellWidth: cellW,
+        fontSize,
+        font,
+        align,
+        valign,
+        hasFixedFontSize: prefsFontSize !== undefined,
+      });
+      for (const item of chars) {
+        page.drawText(item.char, {
+          x: item.x,
+          y: item.y,
+          size: item.size,
           font,
           color,
         });
-      });
+      }
     } else {
       drawFittedText(page, masked, box, font, { fontSize: prefsFontSize, color, align, valign });
     }
