@@ -68,7 +68,11 @@ signed PDF with an audit trail page.
     so the builder's `X-CSRF-Token` header passes the Worker's CSRF check.
   - `src/ui/sign.js`: custom element wrapper mounting upstream `submission_form/form.vue` (mirroring
     upstream `app/javascript/form.js`) with this port's data attributes, including `dryRun` for the
-    read-only template preview.
+    read-only template preview, plus a small listener opening the server-rendered decline modal
+    (the copied Vue app does not render a decline control under this port's props). The decline
+    button/modal markup lives in `src/views/pages.ts` `signerBody` (adapted from upstream
+    `submit_form/show.html.erb` + `_decline_form.html.erb` + `shared/html_modal.html.erb`), posting to
+    the port's CSRF-protected `/sign/:token/decline` route; no upstream Vue file was changed.
   - `app/javascript/submission_form/phone_step.vue`: one guarded early-return in `submit()` so a
     phone field with `preferences.no_verification` (set by `src/compat.ts` for this port) is
     collected as a plain international number without SMS verification, since no SMS provider is
@@ -93,9 +97,25 @@ signed PDF with an audit trail page.
   Autosave PUTs to `/templates/:id` in upstream's payload shape.
 - **Sending**: builder Send / template card Send opens an "Add New Recipients" page (adapted from
   upstream's detailed recipient form) where each signer role gets a name and optional email, plus an
-  optional custom subject/message, a preserved/any signing-order option, and "Add New" rows to send
-  several submissions at once. Links are generated per signer; email is attempted only when the
-  optional Cloudflare Email Sending binding is configured (otherwise copy-link UX is shown).
+  optional custom subject/message, a preserved/any signing-order option, a `send_email` toggle
+  (default on when email is configured; disabled with a copy-link note when not), and "Add New" rows
+  to send several submissions at once. Links are generated per signer; invitation emails are sent
+  through the configured provider when enabled.
+- **Email delivery (Settings → Email)**: configure Resend API, Postmark API, Mailgun API (domain +
+  US/EU region), a Custom Webhook / HTTP relay (JSON `{to, from, subject, text, html}` with optional
+  Authorization header), or Cloudflare Email Sending when a `send_email` binding is present (the
+  legacy `SEND_EMAIL`/`EMAIL_FROM` path still works). Stored credentials are never rendered back
+  (masked, blank keeps the stored value) and are AES-GCM encrypted at rest when `APP_SECRET` is set.
+  A "Send test email" form reports provider success/error without leaking credentials. Invitations,
+  re-sends, completion notifications (owner + submitters) and decline notifications (owner + other
+  submitters) are sent when configured and their outcomes are logged in the audit trail; failures
+  never block submission creation, signing or declining.
+- **Decline flow**: signers can decline from the signing page (upstream copy/modal with an optional
+  reason). Declining marks the submitter and submission declined (D1 `declined_at`/`decline_reason`),
+  blocks signing for all parties, shows the upstream "Form has been declined on" page on revisit,
+  adds a Declined filter tab + badge + reason to the submissions list and detail page, emits the
+  `form.declined` webhook with HMAC/delivery logging, logs a `decline_form` audit event, and exposes
+  declined fields in the REST API. The decline form POST is CSRF-protected.
 - **Template management**: clone, archive + archived list + restore, permanent delete, dashboard
   search, and rename (builder title edit persists).
 - **Multi-party & signing order**: add/rename/remove parties in the builder; per-submitter copy
@@ -122,7 +142,9 @@ signed PDF with an audit trail page.
   for the Vue apps), and HttpOnly/SameSite=Lax/Secure session cookies. Failed login keeps the email
   and renders the flash with HTTP 200.
 - **Submissions dashboard**: DocSeal's list cards with status badges, per-signer names/badges,
-  copy-link buttons, download buttons, All/Pending/Completed tabs, and view toggle.
+  copy-link buttons, download buttons, All/Pending/Completed/Declined tabs with counts (2×2 grid on
+  mobile, single row on desktop), and view toggle. Mobile heading/tabs are tuned so "Submissions"
+  and all tab labels render without mid-word truncation at 390px and 360px.
 - **Submission detail**: upstream-style header with submitter preview, logo/download actions,
   rendered PDF pages with overlaid submitted values, signer cards (role, name, email, status, Copy
   Link / Sign in-person actions, submitted values incl. signature image), and an Event Log.
@@ -133,8 +155,10 @@ signed PDF with an audit trail page.
 - **Completed page**: upstream completed view (DocuSeal logo, signed card, Download documents
   button) with attribution.
 - **Signed PDF**: when every signer has finished, the Worker flattens all values onto the source PDF
-  (signature PNGs, fitted text, formatted dates, check marks), merges source PDFs, appends an
-  audit-trail page, stores it in R2 and records its SHA-256. Signers and admins can download it.
+  (signature PNGs, fitted text, formatted dates, check marks, cells drawn in a single row per
+  upstream `generate_result_attachments.rb` with right-align support and font shrinking), merges
+  source PDFs, appends an audit-trail page, stores it in R2 and records its SHA-256. Signers and
+  admins can download it.
 - **Audit trail**: submission created, link created/sent, signer opened (first page view), signer
   completed, document generated — with IP/user agent where applicable — shown in the admin UI and
   included in the signed PDF.
@@ -143,8 +167,7 @@ signed PDF with an audit trail page.
 
 Multi-tenant accounts/teams/roles; template folders/sharing/versions; dynamic documents/templates;
 HTML/DOCX/Google Drive imports; payment/KBA/verification/formula/conditional field types; SMS
-verification (phone is a plain input); decline/resubmit/delegate/invite flows (the copied
-`submission_form` does not render a decline control under this port's props); email
+verification (phone is a plain input); resubmit/delegate/invite flows; email
 templates/reminders/2FA; SSO/MFA; i18n (English only); embedded SDKs; bulk CSV/XLSX sends; PDF
 signature verification; S3/GCS/Azure storage; PostgreSQL/MySQL; native iOS/Android shells; the
 newsletter/app-tour onboarding prompt. PDF page previews are rendered client-side with pdf.js

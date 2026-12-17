@@ -526,6 +526,212 @@ async function main() {
   assert(eventTypes.includes('form.completed'), 'form.completed delivered');
   ok('webhooks delivered with valid HMAC: ' + [...new Set(eventTypes)].join(', '));
 
+  console.log('9. Email settings, mocked provider delivery, invitations/completion/decline notifications');
+  const emails = [];
+  const { createServer: createMailServer } = await import('node:http');
+  const mailServer = createMailServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      try { emails.push({ headers: req.headers, body: JSON.parse(raw) }); } catch { emails.push({ headers: req.headers, body: { raw } }); }
+      res.writeHead(200); res.end('ok');
+    });
+  });
+  await new Promise((resolve) => mailServer.listen(8798, '127.0.0.1', resolve));
+  const waitFor = async (predicate, timeout = 10000) => {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const found = predicate();
+      if (found) return found;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return null;
+  };
+
+  const sendPageHtml = await (await fetch(`${BASE}/templates/${restTemplateId}/submissions/new`, { headers: { Cookie: cookie } })).text();
+  assert(sendPageHtml.includes('Email is not configured yet'), 'send form shows unconfigured email fallback note');
+  assert(/name="send_email"[^>]*disabled/.test(sendPageHtml), 'send_email toggle disabled when email is unconfigured');
+  ok('unconfigured send form falls back to copy-link note');
+
+  await formPost('/settings/email', { provider: 'resend', from_email: 'notify@example.com', from_name: 'DocuSeal', api_key: 're_integration_secret_1234' }, { expectStatus: 303 });
+  const emailPage1 = await (await fetch(`${BASE}/settings/email`, { headers: { Cookie: cookie } })).text();
+  assert(!emailPage1.includes('re_integration_secret_1234'), 'stored Resend API key is never rendered');
+  assert(emailPage1.includes('••••'), 'stored API key is shown masked');
+  ok('email settings persist and mask secrets');
+
+  await formPost('/settings/email', { provider: 'webhook', from_email: 'notify@example.com', from_name: 'DocuSeal', webhook_url: 'http://127.0.0.1:8798/send', webhook_auth: 'relay-secret-token' }, { expectStatus: 303 });
+  const emailPage2 = await (await fetch(`${BASE}/settings/email`, { headers: { Cookie: cookie } })).text();
+  assert(!emailPage2.includes('relay-secret-token'), 'stored webhook auth secret is never rendered');
+  assert(emailPage2.includes('••••••••oken'), 'webhook auth secret shown masked with last 4 chars');
+  ok('webhook relay provider saved with masked credentials');
+
+  await formPost('/settings/email/test', { to: 'test-recipient@example.com' }, { expectStatus: 303 });
+  const testMail = await waitFor(() => emails.find((e) => e.body.to === 'test-recipient@example.com'));
+  assert(testMail, 'test email delivered to the mock relay');
+  assert(testMail.headers.authorization === 'Bearer relay-secret-token', 'webhook relay Authorization header sent');
+  assert(testMail.body.from === 'DocuSeal <notify@example.com>', 'From name/email formatted');
+  assert(testMail.body.subject === 'DocuSeal test email', 'test email subject');
+  assert(typeof testMail.body.text === 'string' && testMail.body.html.includes('<p>'), 'test email has text and html bodies');
+  ok('send test email uses the configured webhook relay');
+
+  const mailSub = await rest('/api/submissions', {
+    method: 'POST',
+    body: { template_id: restTemplateId, submitters: [{ role: 'First Party', name: 'Mail Signer', email: 'mailsigner@example.com' }] },
+    expectStatus: 201,
+  });
+  const mailSubmitterId = mailSub.data[0].id;
+  const mailSubmissionId = mailSub.data[0].submission_id;
+  const mailToken = mailSub.data[0].slug;
+  const invitationMail = await waitFor(() => emails.find((e) => e.body.to === 'mailsigner@example.com'));
+  assert(invitationMail, 'invitation email sent on submission creation');
+  assert(invitationMail.body.text.includes(`/sign/${mailToken}`), 'invitation email contains the signing link');
+  ok('invitation email sent automatically with /sign link');
+
+  const resendRes = await formPost(`/submissions/${mailSubmissionId}/submitters/${mailSubmitterId}/resend`, {}, { expectStatus: 303 });
+  assert(String(resendRes.res.headers.get('location')).includes('notice='), 're-send email action reports success');
+  const resent = await waitFor(() => emails.filter((e) => e.body.to === 'mailsigner@example.com').length >= 2);
+  assert(resent, 're-send email sends a second invitation');
+  ok('re-send email action delivers via configured provider');
+
+  const skippedCreate = await formPost(`/templates/${restTemplateId}/submissions`, {
+    'signers[0][name]': 'Skipped Mail',
+    'signers[0][email]': 'skipped@example.com',
+    signing_order: 'any',
+  }, { expectStatus: 303 });
+  assert(String(skippedCreate.res.headers.get('location')).includes('/submissions/'), 'submission created without email toggle');
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  assert(!emails.some((e) => e.body.to === 'skipped@example.com'), 'unchecked send_email skips the invitation email');
+  ok('send_email toggle off skips invitation email');
+
+  const mailComplete = new FormData();
+  mailComplete.append('values[rt]', 'Mail Signer');
+  mailComplete.append('completed', 'true');
+  const mailCompRes = await fetch(`${BASE}/s/${mailToken}`, { method: 'POST', body: mailComplete });
+  assert(mailCompRes.status === 200, 'email test submission completed via /s/:token');
+  const completionMails = await waitFor(() => {
+    const found = emails.filter((e) => String(e.body.subject ?? '').includes('has been completed'));
+    return found.length >= 2 ? found : null;
+  });
+  assert(completionMails, 'completion notification emails sent to owner and submitter');
+  assert(completionMails.some((e) => e.body.to === OWNER.email.toLowerCase()), 'owner receives completion notification');
+  assert(completionMails.some((e) => e.body.to === 'mailsigner@example.com'), 'submitter receives completion notification');
+  const mailAudit = await request(`/api/submissions/${mailSubmissionId}`, { expectStatus: 200 });
+  assert(mailAudit.data.submission.events.some((e) => e.type === 'email.sent' && e.detail.includes('Completion notification')), 'completion email outcome logged in audit trail');
+  ok('completion notifications sent and logged');
+
+  const declineMailSub = await rest('/api/submissions', {
+    method: 'POST',
+    body: { template_id: restTemplateId, submitters: [{ role: 'First Party', name: 'Decline Signer', email: 'decliner@example.com' }] },
+    expectStatus: 201,
+  });
+  const declineMailToken = declineMailSub.data[0].slug;
+  const declineMailSubmissionId = declineMailSub.data[0].submission_id;
+  const declineMailSubmitterId = declineMailSub.data[0].id;
+  await waitFor(() => emails.find((e) => e.body.to === 'decliner@example.com'));
+  await request(`/api/sign/${declineMailToken}/decline`, { method: 'POST', auth: false, body: { reason: 'Price too high' }, expectStatus: 200 });
+  const declineMail = await waitFor(() => emails.find((e) => e.body.to === OWNER.email.toLowerCase() && String(e.body.subject).includes('declined')));
+  assert(declineMail, 'decline notification emailed to owner');
+  assert(declineMail.body.text.includes('Price too high'), 'decline notification contains the reason');
+  ok('decline notification emailed to owner');
+
+  const declinedDetail = await rest(`/api/submissions/${declineMailSubmissionId}`, { expectStatus: 200 });
+  assert(declinedDetail.data.status === 'declined', 'REST submission status is declined');
+  assert(declinedDetail.data.declined_at && declinedDetail.data.decline_reason === 'Price too high', 'REST submission exposes declined_at/decline_reason');
+  assert(declinedDetail.data.submitters[0].status === 'declined', 'REST submitter status is declined');
+  assert(declinedDetail.data.submitters[0].declined_at && declinedDetail.data.submitters[0].decline_reason === 'Price too high', 'REST submitter exposes declined_at/decline_reason');
+  const declinedSubmitterApi = await rest(`/api/submitters/${declineMailSubmitterId}`, { expectStatus: 200 });
+  assert(declinedSubmitterApi.data.status === 'declined' && declinedSubmitterApi.data.decline_reason === 'Price too high', 'REST /api/submitters/:id exposes decline fields');
+  const declinedSubmitAttempt = await request(`/api/sign/${declineMailToken}/submit`, {
+    method: 'POST',
+    auth: false,
+    body: { values: { rt: { text: 'QA Value' } } },
+  });
+  isJsonError(declinedSubmitAttempt, 'declined');
+  ok('REST API exposes declined status/reason and blocks signing');
+
+  console.log('10. Declined webhook with HMAC, CSRF on decline POST, multi-party decline');
+  const csrfSub = await rest('/api/submissions', {
+    method: 'POST',
+    body: { template_id: restTemplateId, submitters: [{ role: 'First Party', name: 'CSRF Signer', email: 'csrf@example.com' }] },
+    expectStatus: 201,
+  });
+  const csrfToken = csrfSub.data[0].slug;
+  const noCsrfRes = await fetch(`${BASE}/sign/${csrfToken}/decline`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'reason=no-csrf',
+    redirect: 'manual',
+  });
+  assert(noCsrfRes.status === 403, `decline POST without CSRF is rejected (got ${noCsrfRes.status})`);
+  const signPageRes = await fetch(`${BASE}/sign/${csrfToken}`, { redirect: 'manual' });
+  const signPageHtml = await signPageRes.text();
+  const csrfCookieEntry = (signPageRes.headers.getSetCookie?.() ?? []).find((entry) => entry.startsWith('ds_csrf='));
+  const csrfField = /name="_csrf" value="([^"]+)"/.exec(signPageHtml);
+  assert(csrfCookieEntry && csrfField, 'signer page issues CSRF cookie and hidden field');
+  const csrfVal = decodeURIComponent(csrfCookieEntry.split(';')[0].split('=')[1]);
+  const declineFormRes = await fetch(`${BASE}/sign/${csrfToken}/decline`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: `ds_csrf=${csrfVal}` },
+    body: new URLSearchParams({ reason: 'Declined from the form', _csrf: csrfVal }),
+    redirect: 'manual',
+  });
+  assert(declineFormRes.status === 303, `decline form POST redirects (got ${declineFormRes.status})`);
+  const declinedPageHtml = await (await fetch(`${BASE}/sign/${csrfToken}`, { redirect: 'manual' })).text();
+  assert(declinedPageHtml.includes('Form has been declined on'), 'signer revisit shows the declined page');
+  const csrfDetail = await request(`/api/submissions/${csrfSub.data[0].submission_id}`, { expectStatus: 200 });
+  assert(csrfDetail.data.submission.events.some((e) => e.type === 'decline_form' && e.detail.includes('Declined from the form')), 'decline_form audit event recorded');
+  ok('decline POST enforces CSRF and shows declined page on revisit');
+
+  const declineEvents = [];
+  const declineReceiver = createMailServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => { declineEvents.push({ headers: req.headers, body: raw }); res.writeHead(200); res.end('ok'); });
+  });
+  await new Promise((resolve) => declineReceiver.listen(8797, '127.0.0.1', resolve));
+  await formPost('/settings/webhooks', { url: 'http://127.0.0.1:8797/decline', 'events[]': 'form.declined' }, { expectStatus: 303 });
+  const whPageHtml = await (await fetch(`${BASE}/settings/webhooks`, { headers: { Cookie: cookie } })).text();
+  const hmacSecrets = [...whPageHtml.matchAll(/whsec_[A-Za-z0-9+/=]+/g)].map((m) => m[0]);
+  assert(hmacSecrets.length > 0, 'webhook HMAC secrets available');
+
+  const multiSub = await rest('/api/submissions', {
+    method: 'POST',
+    body: {
+      template_id: templateId,
+      submitters: [
+        { role: 'Client', name: 'Decline Party', email: 'party1@example.com' },
+        { role: 'Reviewer', name: 'Other Party', email: 'party2@example.com' },
+      ],
+    },
+    expectStatus: 201,
+  });
+  const multiTokens = multiSub.data.map((s) => s.slug);
+  assert(multiTokens.length === 2, 'multi-party submission has two signers');
+  await request(`/api/sign/${multiTokens[0]}/decline`, { method: 'POST', auth: false, body: { reason: 'Terms rejected' }, expectStatus: 200 });
+  const formDeclined = await waitFor(() => declineEvents.find((r) => {
+    try { return JSON.parse(r.body).event_type === 'form.declined'; } catch { return false; }
+  }));
+  assert(formDeclined, 'form.declined webhook delivered');
+  const signatureHeader = formDeclined.headers['x-docuseal-signature'];
+  assert(signatureHeader && signatureHeader.includes('.'), 'form.declined has X-Docuseal-Signature');
+  const [sigTs, sigHex] = signatureHeader.split('.');
+  const hmacMatches = hmacSecrets.some((secret) => createHmac('sha256', secret).update(`${sigTs}.${formDeclined.body}`).digest('hex') === sigHex);
+  assert(hmacMatches, 'form.declined HMAC verifies against a stored webhook secret');
+  const declinedPayload = JSON.parse(formDeclined.body);
+  assert(declinedPayload.data.status === 'declined' && declinedPayload.data.decline_reason === 'Terms rejected', 'form.declined payload has declined submitter fields');
+  ok('form.declined webhook delivered with valid HMAC');
+
+  const multiDetail = await request(`/api/submissions/${multiSub.data[0].submission_id}`, { expectStatus: 200 });
+  assert(multiDetail.data.submission.status === 'declined', 'multi-party submission marked declined');
+  const otherSignerPage = await (await fetch(`${BASE}/sign/${multiTokens[1]}`, { redirect: 'manual' })).text();
+  assert(otherSignerPage.includes('Form has been declined on'), 'other party sees the declined page');
+  const otherSignerSubmit = await request(`/api/sign/${multiTokens[1]}/submit`, { method: 'POST', auth: false, body: { values: { 'date-b': { text: '2026-12-16' }, 'check-b': { checked: true } } } });
+  isJsonError(otherSignerSubmit, 'declined');
+  ok('multi-party decline stops the other party from signing');
+
+  mailServer.close();
+  declineReceiver.close();
+
   console.log('\nAll integration checks passed.');
 }
 
