@@ -16,6 +16,7 @@ import {
   type EmailConfig,
 } from '../src/email';
 import { declineSubmitter } from '../src/decline';
+import { settingsEmailBody } from '../src/views/pages';
 import type { Env } from '../src/env';
 import type { SubmissionRow, SubmitterRow } from '../src/store';
 
@@ -398,6 +399,18 @@ describe('email settings persistence and secret masking', () => {
     expect(maskSecret(null)).toBeNull();
     expect(maskSecret('short')).toBe('••••••••');
     expect(EMAIL_PROVIDERS).toContain('webhook');
+  });
+
+  it('settings page reports the Cloudflare binding sender when no provider is saved', () => {
+    const html = settingsEmailBody({
+      settings: null,
+      providers: ['resend', 'postmark', 'mailgun', 'webhook', 'cloudflare'],
+      hasCloudflareBinding: true,
+      cloudflareFrom: 'noreply@notify.agomi.ai',
+    });
+    expect(html).toContain('Cloudflare Email Sending via noreply@notify.agomi.ai');
+    expect(html).toContain('value="noreply@notify.agomi.ai"');
+    expect(html).toContain('<option value="cloudflare" selected>');
   });
 
   it('sendTestEmail returns a clear error when unconfigured', async () => {
