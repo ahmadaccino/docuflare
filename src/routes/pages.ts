@@ -1700,6 +1700,7 @@ async function renderSettingsEmail(c: Context<AppBindings>): Promise<Response> {
         settings,
         providers: EMAIL_PROVIDERS.filter((provider) => provider !== 'cloudflare' || Boolean(c.env.SEND_EMAIL)),
         hasCloudflareBinding: Boolean(c.env.SEND_EMAIL),
+        cloudflareFrom: c.env.SEND_EMAIL && c.env.EMAIL_FROM ? c.env.EMAIL_FROM : null,
       }),
       flash: queryFlash(c),
     }),
@@ -1736,7 +1737,12 @@ pageRoutes.post('/settings/email/test', async (c) => {
   const to = (form.get('to') ?? '').trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) return redirectError('/settings/email', 'Enter a valid email address for the test.');
   const result = await sendTestEmail(c.env, to);
-  if (result.status === 'sent') return redirectNotice('/settings/email', `Test email sent to ${to}.`);
+  if (result.status === 'sent') {
+    return redirectNotice(
+      '/settings/email',
+      result.messageId ? `Test email sent to ${to} (messageId: ${result.messageId}).` : `Test email sent to ${to}.`,
+    );
+  }
   if (result.status === 'not_configured') {
     return redirectError('/settings/email', result.error ?? 'Email is not configured yet. Save a provider first.');
   }

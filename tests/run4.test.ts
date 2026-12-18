@@ -293,16 +293,29 @@ describe('email providers with mocked fetch', () => {
     });
   });
 
-  it('uses the Cloudflare send_email binding when configured', async () => {
+  it('uses the Cloudflare send_email binding with text and html and captures messageId', async () => {
     const sent: unknown[] = [];
     const env = {
       DB: emailFakeDb().db,
-      SEND_EMAIL: { send: async (message: unknown) => { sent.push(message); } },
+      SEND_EMAIL: {
+        send: async (message: unknown) => {
+          sent.push(message);
+          return { messageId: 'cf-message-123' };
+        },
+      },
       EMAIL_FROM: 'binding@example.com',
     } as never;
-    const result = await sendEmail(env, { to: 'signer@example.com', subject: 'Hi', text: 'Body' });
-    expect(result.status).toBe('sent');
-    expect(sent).toEqual([{ to: 'signer@example.com', from: 'binding@example.com', subject: 'Hi', text: 'Body' }]);
+    const result = await sendEmail(env, { to: 'signer@example.com', subject: 'Hi', text: 'Line one\n\nLine two' });
+    expect(result).toEqual({ status: 'sent', messageId: 'cf-message-123' });
+    expect(sent).toEqual([
+      {
+        to: 'signer@example.com',
+        from: 'binding@example.com',
+        subject: 'Hi',
+        text: 'Line one\n\nLine two',
+        html: '<p>Line one</p>\n<p>Line two</p>',
+      },
+    ]);
   });
 
   it('reports provider errors without leaking credentials', async () => {

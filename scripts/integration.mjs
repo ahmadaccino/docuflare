@@ -549,9 +549,16 @@ async function main() {
   };
 
   const sendPageHtml = await (await fetch(`${BASE}/templates/${restTemplateId}/submissions/new`, { headers: { Cookie: cookie } })).text();
-  assert(sendPageHtml.includes('Email is not configured yet'), 'send form shows unconfigured email fallback note');
-  assert(/name="send_email"[^>]*disabled/.test(sendPageHtml), 'send_email toggle disabled when email is unconfigured');
-  ok('unconfigured send form falls back to copy-link note');
+  const sendEmailInput = /<input[^>]*name="send_email"[^>]*>/.exec(sendPageHtml)?.[0] ?? '';
+  if (sendPageHtml.includes('Email is not configured yet')) {
+    assert(sendEmailInput.includes('disabled'), 'send_email toggle disabled when email is unconfigured');
+    assert(!sendEmailInput.includes('checked'), 'send_email toggle unchecked when email is unconfigured');
+    ok('unconfigured send form falls back to copy-link note');
+  } else {
+    assert(sendEmailInput.includes('checked'), 'send_email toggle checked by default when a provider is configured');
+    assert(!sendEmailInput.includes('disabled'), 'send_email toggle enabled when a provider is configured');
+    ok('configured send form defaults the send_email toggle on');
+  }
 
   await formPost('/settings/email', { provider: 'resend', from_email: 'notify@example.com', from_name: 'DocuSeal', api_key: 're_integration_secret_1234' }, { expectStatus: 303 });
   const emailPage1 = await (await fetch(`${BASE}/settings/email`, { headers: { Cookie: cookie } })).text();

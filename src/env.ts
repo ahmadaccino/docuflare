@@ -1,10 +1,11 @@
 export interface SendEmailBinding {
   send(message: {
-    to: string;
     from: string;
+    to: string | string[];
     subject: string;
-    text: string;
-  }): Promise<void>;
+    text?: string;
+    html?: string;
+  }): Promise<{ messageId?: string }>;
 }
 
 export interface Env {

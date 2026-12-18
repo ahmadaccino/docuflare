@@ -615,7 +615,7 @@ export function sendSubmissionBody(input: {
     </div>
     <div class="form-control">
       <label class="label cursor-pointer justify-start gap-2">
-        <input type="checkbox" name="send_email" value="1" class="base-checkbox" ${input.emailConfigured ? 'checked' : 'checked disabled'}>
+        <input type="checkbox" name="send_email" value="1" class="base-checkbox" ${input.emailConfigured ? 'checked' : 'disabled'}>
         <span>${esc(t('send_emails'))}</span>
       </label>
       ${
@@ -1453,12 +1453,15 @@ export function settingsEmailBody(input: {
   settings: EmailSettingsView | null;
   providers: readonly string[];
   hasCloudflareBinding: boolean;
+  cloudflareFrom?: string | null;
 }): string {
   const s = input.settings;
+  const cloudflareFrom = input.cloudflareFrom ?? null;
+  const selectedProvider = s?.provider ?? (cloudflareFrom ? 'cloudflare' : null);
   const providerOptions = input.providers
     .map(
       (provider) =>
-        `<option value="${esc(provider)}" ${s?.provider === provider ? 'selected' : ''}>${esc(EMAIL_PROVIDER_LABELS[provider] ?? provider)}</option>`,
+        `<option value="${esc(provider)}" ${selectedProvider === provider ? 'selected' : ''}>${esc(EMAIL_PROVIDER_LABELS[provider] ?? provider)}</option>`,
     )
     .join('\n        ');
   const apiKeyPlaceholder = s?.apiKeyMasked
@@ -1475,7 +1478,9 @@ export function settingsEmailBody(input: {
     ${
       s
         ? `<div class="alert mb-4"><span>${esc(t('email_has_been_sent'))} Provider: ${esc(EMAIL_PROVIDER_LABELS[s.provider] ?? s.provider)} — From: ${esc(s.fromEmail)}</span></div>`
-        : `<div class="alert mb-4"><span>Email is not configured yet. Signing links can be copied manually from the submission page.</span></div>`
+        : cloudflareFrom
+          ? `<div class="alert mb-4"><span>Email is configured: Cloudflare Email Sending via ${esc(cloudflareFrom)} (Worker send_email binding).</span></div>`
+          : `<div class="alert mb-4"><span>Email is not configured yet. Signing links can be copied manually from the submission page.</span></div>`
     }
     <div class="card bg-base-200">
       <div class="card-body p-6">
@@ -1490,7 +1495,7 @@ export function settingsEmailBody(input: {
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div class="form-control">
               <label for="email_from_email" class="label">From email</label>
-              <input type="email" name="from_email" id="email_from_email" class="base-input" required value="${esc(s?.fromEmail ?? '')}" placeholder="notifications@example.com">
+              <input type="email" name="from_email" id="email_from_email" class="base-input" required value="${esc(s?.fromEmail ?? cloudflareFrom ?? '')}" placeholder="notifications@example.com">
             </div>
             <div class="form-control">
               <label for="email_from_name" class="label">From name <span class="opacity-60">(optional)</span></label>
@@ -1531,7 +1536,7 @@ export function settingsEmailBody(input: {
         </form>
         <p class="text-sm opacity-70 mt-3">${
           input.hasCloudflareBinding
-            ? 'Cloudflare Email Sending is available through the Worker send_email binding.'
+            ? `Cloudflare Email Sending is available through the Worker send_email binding${cloudflareFrom ? ` (${esc(cloudflareFrom)})` : ''}.`
             : 'Cloudflare Email Sending is not available on this Worker (no send_email binding is configured).'
         }</p>
       </div>

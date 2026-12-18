@@ -94,5 +94,13 @@ window.addEventListener('DOMContentLoaded', () => {
   const flash = document.querySelector('[data-flash]');
   if (flash) {
     window.setTimeout(() => flash.remove(), 6000);
+    // Flash messages live in query params (?notice= / ?error=). Strip them after rendering so a
+    // reload does not show a stale status line.
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('notice') || url.searchParams.has('error')) {
+      url.searchParams.delete('notice');
+      url.searchParams.delete('error');
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    }
   }
 });

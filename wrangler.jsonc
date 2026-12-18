@@ -22,6 +22,15 @@
       "bucket_name": "docuseal-docs"
     }
   ],
+  "send_email": [
+    {
+      "name": "SEND_EMAIL",
+      "allowed_sender_addresses": ["noreply@notify.agomi.ai"]
+    }
+  ],
+  "vars": {
+    "EMAIL_FROM": "noreply@notify.agomi.ai"
+  },
   "observability": {
     "enabled": true
   }

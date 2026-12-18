@@ -42,6 +42,7 @@ export interface EmailMessage {
 export interface EmailSendResult {
   status: EmailStatus;
   error?: string;
+  messageId?: string;
 }
 
 export interface EmailRecipientResult extends EmailSendResult {
@@ -231,14 +232,20 @@ async function readProviderError(response: Response): Promise<string> {
   }
 }
 
-async function sendViaProvider(env: Env, config: EmailConfig, message: EmailMessage): Promise<void> {
+async function sendViaProvider(env: Env, config: EmailConfig, message: EmailMessage): Promise<string | null> {
   const html = message.html ?? textToHtml(message.text);
   const from = formatFrom(config);
 
   if (config.provider === 'cloudflare') {
     if (!env.SEND_EMAIL) throw new Error('Cloudflare Email Sending binding is not configured');
-    await env.SEND_EMAIL.send({ to: message.to, from: config.fromEmail, subject: message.subject, text: message.text });
-    return;
+    const result = await env.SEND_EMAIL.send({
+      to: message.to,
+      from: config.fromEmail,
+      subject: message.subject,
+      text: message.text,
+      html,
+    });
+    return result?.messageId ?? null;
   }
   if (config.provider === 'resend') {
     const response = await fetch('https://api.resend.com/emails', {
@@ -248,7 +255,7 @@ async function sendViaProvider(env: Env, config: EmailConfig, message: EmailMess
       signal: AbortSignal.timeout(10000),
     });
     if (!response.ok) throw new Error(await readProviderError(response));
-    return;
+    return null;
   }
   if (config.provider === 'postmark') {
     const response = await fetch('https://api.postmarkapp.com/email', {
@@ -269,7 +276,7 @@ async function sendViaProvider(env: Env, config: EmailConfig, message: EmailMess
       signal: AbortSignal.timeout(10000),
     });
     if (!response.ok) throw new Error(await readProviderError(response));
-    return;
+    return null;
   }
   if (config.provider === 'mailgun') {
     const base = config.mailgunRegion === 'eu' ? 'https://api.eu.mailgun.net' : 'https://api.mailgun.net';
@@ -290,7 +297,7 @@ async function sendViaProvider(env: Env, config: EmailConfig, message: EmailMess
       signal: AbortSignal.timeout(10000),
     });
     if (!response.ok) throw new Error(await readProviderError(response));
-    return;
+    return null;
   }
   if (config.provider === 'webhook') {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -303,7 +310,7 @@ async function sendViaProvider(env: Env, config: EmailConfig, message: EmailMess
       signal: AbortSignal.timeout(10000),
     });
     if (!response.ok) throw new Error(await readProviderError(response));
-    return;
+    return null;
   }
   throw new Error('Unsupported email provider');
 }
@@ -330,8 +337,8 @@ export async function sendEmail(
   const validationError = validateEmailConfig(config, { hasCloudflareBinding: Boolean(env.SEND_EMAIL) });
   if (validationError) return { status: 'not_configured', error: validationError };
   try {
-    await sendViaProvider(env, config, message);
-    return { status: 'sent' };
+    const messageId = await sendViaProvider(env, config, message);
+    return messageId ? { status: 'sent', messageId } : { status: 'sent' };
   } catch (error) {
     const raw = error instanceof Error ? error.message : 'Email provider request failed';
     const safe = redact(raw, [config.apiKey, config.webhookAuth, env.APP_SECRET]);

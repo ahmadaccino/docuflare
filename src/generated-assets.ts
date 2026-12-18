@@ -6,7 +6,7 @@ export interface AssetEntry {
 
 export const ASSETS: Record<'app' | 'builder' | 'sign', AssetEntry> = {
   "app": {
-    "file": "/assets/app-DanHtm1k.js",
+    "file": "/assets/app-C6IGgkPg.js",
     "css": [
       "/assets/pdf-preview-0aIJwGb-.css"
     ]
