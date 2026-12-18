@@ -34,7 +34,7 @@ function headMeta(title: string): string {
 <meta property="og:title" content="${esc(title)}">
 <meta property="og:description" content="${esc(description)}">
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="DocuSeal">
+<meta property="og:site_name" content="DocuFlare">
 <meta name="theme-color" content="#faf7f5">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-icon-180x180.png">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
@@ -58,7 +58,7 @@ export function renderFlash(flash?: FlashMessage | null): string {
 
 /** Upstream shared/_navbar (adapted: single-owner instance, only available links). */
 export function navbar(user: AuthUser | null, path: string): string {
-  const brand = `<a href="/" class="text-2xl font-bold items-center flex space-x-2">${logoSvg()} <span>DocuSeal</span></a>`;
+  const brand = `<a href="/" class="text-2xl font-bold items-center flex space-x-2">${logoSvg()} <span>DocuFlare</span></a>`;
   if (!user) {
     const showSignIn = path !== '/login' && path !== '/setup';
     return `<nav class="max-w-6xl mb-4 mx-auto px-4 md:px-2 py-3 flex items-center justify-between">
@@ -138,7 +138,7 @@ export interface StandardPageOptions {
 
 /** Upstream layouts/application.html.erb equivalent: navbar + max-w-6xl main + flash. */
 export function standardPage(options: StandardPageOptions): string {
-  const title = options.title ?? 'DocuSeal';
+  const title = options.title ?? 'DocuFlare';
   return `<!DOCTYPE html>
 <html data-theme="docuseal" lang="en">
 <head>

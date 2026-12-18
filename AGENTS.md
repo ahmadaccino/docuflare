@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Conventions for working in this repository (DocuSeal Cloud — Cloudflare port of DocuSeal).
+Conventions for working in this repository (DocuFlare — Cloudflare port of DocuSeal).
 
 ## Project shape
 

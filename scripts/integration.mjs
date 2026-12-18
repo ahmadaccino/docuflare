@@ -71,7 +71,7 @@ async function makeSourcePdf() {
   const bold = await doc.embedFont(StandardFonts.HelveticaBold);
   const page = doc.addPage([612, 792]);
   page.drawText('SERVICE AGREEMENT', { x: 60, y: 710, size: 22, font: bold, color: rgb(0.07, 0.09, 0.15) });
-  page.drawText('This is an integration test document for DocuSeal Cloud.', {
+  page.drawText('This is an integration test document for DocuFlare.', {
     x: 60,
     y: 670,
     size: 12,
@@ -570,7 +570,7 @@ async function main() {
   assert(testMail, 'test email delivered to the mock relay');
   assert(testMail.headers.authorization === 'Bearer relay-secret-token', 'webhook relay Authorization header sent');
   assert(testMail.body.from === 'DocuSeal <notify@example.com>', 'From name/email formatted');
-  assert(testMail.body.subject === 'DocuSeal test email', 'test email subject');
+  assert(testMail.body.subject === 'DocuFlare test email', 'test email subject');
   assert(typeof testMail.body.text === 'string' && testMail.body.html.includes('<p>'), 'test email has text and html bodies');
   ok('send test email uses the configured webhook relay');
 

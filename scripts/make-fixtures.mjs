@@ -13,7 +13,7 @@ const muted = rgb(0.4, 0.44, 0.52);
 
 const page = doc.addPage([612, 792]);
 page.drawText('INDEPENDENT CONTRACTOR AGREEMENT', { x: 60, y: 720, size: 18, font: bold, color: ink });
-page.drawText('DocuSeal Cloud sample document — for signing flow testing', { x: 60, y: 694, size: 10, font, color: muted });
+page.drawText('DocuFlare sample document — for signing flow testing', { x: 60, y: 694, size: 10, font, color: muted });
 
 const paragraphs = [
   'This Independent Contractor Agreement (the "Agreement") is entered into between the',
@@ -58,6 +58,6 @@ page.drawText('Company approval', { x: 360, y: 112, size: 9, font, color: muted 
 page.drawLine({ start: { x: 360, y: 72 }, end: { x: 520, y: 72 }, thickness: 0.8, color: rgb(0.78, 0.81, 0.86) });
 
 doc.setTitle('Independent Contractor Agreement');
-doc.setAuthor('DocuSeal Cloud sample');
+doc.setAuthor('DocuFlare sample');
 writeFileSync(outPath, await doc.save());
 console.log(`wrote ${outPath}`);

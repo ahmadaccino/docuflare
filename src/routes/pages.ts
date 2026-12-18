@@ -97,7 +97,7 @@ import {
 
 export const pageRoutes = new Hono<AppBindings>();
 
-const AUTH_PAGE_TITLE = 'DocuSeal | Open Source Document Signing';
+const AUTH_PAGE_TITLE = 'DocuFlare | Open Source Document Signing';
 
 function waitUntilOf(c: Context<AppBindings>): WaitUntil | undefined {
   try {
@@ -181,7 +181,7 @@ async function renderTemplatesDashboard(
   }
   return c.html(
     standardPage({
-      title: 'DocuSeal',
+      title: 'DocuFlare',
       user,
       path: archived ? '/templates/archived' : '/templates',
       body: templatesDashboardBody({ templates, q, archived, hasArchived }),
@@ -375,7 +375,7 @@ pageRoutes.get('/templates/:id/edit', async (c) => {
   const payload = builderTemplatePayload(loaded.row, loaded.docs, loaded.detail.submitters, loaded.detail.fields);
   return c.html(
     plainPage({
-      title: `${loaded.row.name} - DocuSeal`,
+      title: `${loaded.row.name} - DocuFlare`,
       body: builderShellBody(payload),
       extraScripts: [ASSETS.builder.file],
     }),
@@ -548,7 +548,7 @@ pageRoutes.get('/templates/:id/preferences', async (c) => {
   if (!loaded) return c.html(notFoundPage(), 404);
   return c.html(
     standardPage({
-      title: `${loaded.row.name} - ${'Preferences'} - DocuSeal`,
+      title: `${loaded.row.name} - ${'Preferences'} - DocuFlare`,
       user,
       path: '/templates',
       body: templatePreferencesBody({
@@ -622,7 +622,7 @@ pageRoutes.get('/templates/:id/form', async (c) => {
   });
   return c.html(
     formPage({
-      title: `${loaded.row.name} - DocuSeal`,
+      title: `${loaded.row.name} - DocuFlare`,
       body: templatePreviewBody({
         templateId: loaded.row.id,
         templateName: loaded.row.name,
@@ -852,7 +852,7 @@ async function renderSubmissionsList(c: Context<AppBindings>, user: NonNullable<
 
   return c.html(
     standardPage({
-      title: 'DocuSeal',
+      title: 'DocuFlare',
       user,
       path: '/submissions',
       body: submissionsListBody({
@@ -893,7 +893,7 @@ pageRoutes.get('/submissions/:id', async (c) => {
   const detail = toSubmissionDetail(bundle.submission, bundle.submitters, bundle.events);
   return c.html(
     standardPage({
-      title: 'DocuSeal',
+      title: 'DocuFlare',
       user,
       path: '/submissions',
       body: submissionDetailBody({ detail, origin: new URL(c.req.url).origin }),
@@ -1463,7 +1463,7 @@ pageRoutes.get('/settings/profile', async (c) => {
   const flash = c.req.query('flash');
   return c.html(
     standardPage({
-      title: 'DocuSeal',
+      title: 'DocuFlare',
       user,
       path: '/settings/profile',
       body: settingsProfileBody({
@@ -1486,7 +1486,7 @@ pageRoutes.post('/settings/profile', async (c) => {
   const rerender = (message: string) =>
     c.html(
       standardPage({
-        title: 'DocuSeal',
+        title: 'DocuFlare',
         user,
         path: '/settings/profile',
         body: settingsProfileBody({ user: { ...user, email: email || user.email }, firstName, flash: null }),
@@ -1516,7 +1516,7 @@ pageRoutes.post('/settings/profile/password', async (c) => {
   const rerender = (message: string) =>
     c.html(
       standardPage({
-        title: 'DocuSeal',
+        title: 'DocuFlare',
         user,
         path: '/settings/profile',
         body: settingsProfileBody({ user, firstName: '', flash: null }),
@@ -1545,7 +1545,7 @@ pageRoutes.get('/settings/api', async (c) => {
   const row = await getApiTokenRow(c.env, user.id);
   return c.html(
     standardPage({
-      title: 'DocuSeal - API',
+      title: 'DocuFlare - API',
       user,
       path: '/settings/api',
       body: settingsApiBody({
@@ -1565,7 +1565,7 @@ pageRoutes.post('/settings/api/rotate', async (c) => {
   const created = await createApiToken(c.env, user.id);
   return c.html(
     standardPage({
-      title: 'DocuSeal - API',
+      title: 'DocuFlare - API',
       user,
       path: '/settings/api',
       body: settingsApiBody({
@@ -1603,7 +1603,7 @@ async function renderWebhooks(c: Context<AppBindings>, flash?: string | null): P
   }
   return c.html(
     standardPage({
-      title: 'DocuSeal - Webhooks',
+      title: 'DocuFlare - Webhooks',
       user,
       path: '/settings/webhooks',
       body: settingsWebhooksBody({
@@ -1630,7 +1630,7 @@ pageRoutes.post('/settings/webhooks', async (c) => {
   } catch {
     return c.html(
       standardPage({
-        title: 'DocuSeal - Webhooks',
+        title: 'DocuFlare - Webhooks',
         user,
         path: '/settings/webhooks',
         body: settingsWebhooksBody({ webhooks: [], availableEvents: WEBHOOK_EVENTS, defaultEvents: DEFAULT_WEBHOOK_EVENTS }),
@@ -1642,7 +1642,7 @@ pageRoutes.post('/settings/webhooks', async (c) => {
   if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
     return c.html(
       standardPage({
-        title: 'DocuSeal - Webhooks',
+        title: 'DocuFlare - Webhooks',
         user,
         path: '/settings/webhooks',
         body: settingsWebhooksBody({ webhooks: [], availableEvents: WEBHOOK_EVENTS, defaultEvents: DEFAULT_WEBHOOK_EVENTS }),
@@ -1693,7 +1693,7 @@ async function renderSettingsEmail(c: Context<AppBindings>): Promise<Response> {
   }
   return c.html(
     standardPage({
-      title: 'DocuSeal - Email',
+      title: 'DocuFlare - Email',
       user,
       path: '/settings/email',
       body: settingsEmailBody({
@@ -1754,7 +1754,7 @@ pageRoutes.get('/settings/users', async (c) => {
   }>();
   return c.html(
     standardPage({
-      title: 'DocuSeal - Users',
+      title: 'DocuFlare - Users',
       user,
       path: '/settings/users',
       body: settingsUsersBody({

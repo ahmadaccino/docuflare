@@ -1,10 +1,14 @@
-# DocuSeal Cloud — Cloudflare port
+# DocuFlare
 
-A Cloudflare-native port of [DocuSeal](https://github.com/docusealco/docuseal) (open-source document
-signing). It uses **DocuSeal's own Vue frontend code, Tailwind/DaisyUI theme and markup** on top of a
-TypeScript Worker backend with D1 and R2: upload a PDF, place fields with DocuSeal's template
-builder, send signing links, collect signatures in DocuSeal's signing form, and download a flattened
-signed PDF with an audit trail page.
+**DocuFlare** is a Cloudflare-native port of [DocuSeal](https://github.com/docusealco/docuseal)
+(open-source document signing, AGPL-3.0). It uses **DocuSeal's own Vue frontend code,
+Tailwind/DaisyUI theme and markup** on top of a TypeScript Worker backend with D1 and R2: upload a
+PDF, place fields with DocuSeal's template builder, send signing links, collect signatures in
+DocuSeal's signing form, and download a flattened signed PDF with an audit trail page.
+
+- Repository: <https://github.com/ahmadaccino/docuflare>
+- Live demo: <https://docuflare.ahmad-096.workers.dev> (owner sign-in required; public signer links
+  open normally)
 
 > This is an independent port derived from DocuSeal (AGPL-3.0). It is not affiliated with or
 > endorsed by DocuSeal, Inc. DocuSeal attribution is kept in every app screen, as required by the
@@ -276,11 +280,14 @@ npx wrangler whoami                   # confirm the account name before creating
 npx wrangler d1 create docuseal-db    # put the returned database_id into wrangler.jsonc
 npx wrangler r2 bucket create docuseal-docs
 npx wrangler d1 migrations apply docuseal-db --remote
-npm run deploy                        # scripts/build.mjs + wrangler deploy → https://docuseal-cloudflare.<subdomain>.workers.dev
+npm run deploy                        # scripts/build.mjs + wrangler deploy → https://docuflare.<subdomain>.workers.dev
 ```
 
-The Worker name is `docuseal-cloudflare`, the D1 database is `docuseal-db`, the R2 bucket is
-`docuseal-docs` (see `wrangler.jsonc`). Asset routing is `run_worker_first: true`; the Worker renders
+The Worker name is `docuflare` (deployed at <https://docuflare.ahmad-096.workers.dev>), the D1
+database is `docuseal-db`, the R2 bucket is `docuseal-docs` (see `wrangler.jsonc`). The D1/R2
+resource names keep their historical `docuseal-*` names so the live instance's data (owner account,
+templates, submissions) is preserved across the rebrand from the old `docuseal-cloudflare`
+Worker. Asset routing is `run_worker_first: true`; the Worker renders
 HTML for app routes, serves the JSON API under `/api/*`, and falls back to the assets binding for
 `/assets/*` and static files (unknown routes render upstream's 404 page). Migrations are additive:
 `0003_signer_attachments.sql` only creates a new table.

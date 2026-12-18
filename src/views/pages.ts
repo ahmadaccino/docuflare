@@ -1471,7 +1471,7 @@ export function settingsEmailBody(input: {
   ${settingsNav('email')}
   <div class="flex-grow min-w-0 max-w-3xl">
     <h1 class="text-3xl md:text-4xl font-bold mb-4">${esc(t('email'))}</h1>
-    <p class="opacity-80 mb-4">Configure how DocuSeal Cloud sends signing invitations, completion notifications and decline notifications. When no provider is configured, signing links are shared manually by copying them.</p>
+    <p class="opacity-80 mb-4">Configure how DocuFlare sends signing invitations, completion notifications and decline notifications. When no provider is configured, signing links are shared manually by copying them.</p>
     ${
       s
         ? `<div class="alert mb-4"><span>${esc(t('email_has_been_sent'))} Provider: ${esc(EMAIL_PROVIDER_LABELS[s.provider] ?? s.provider)} — From: ${esc(s.fromEmail)}</span></div>`
@@ -1494,7 +1494,7 @@ export function settingsEmailBody(input: {
             </div>
             <div class="form-control">
               <label for="email_from_name" class="label">From name <span class="opacity-60">(optional)</span></label>
-              <input type="text" name="from_name" id="email_from_name" class="base-input" value="${esc(s?.fromName ?? '')}" placeholder="DocuSeal">
+              <input type="text" name="from_name" id="email_from_name" class="base-input" value="${esc(s?.fromName ?? '')}" placeholder="DocuFlare">
             </div>
           </div>
           <div class="form-control">

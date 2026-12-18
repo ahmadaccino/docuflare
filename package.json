@@ -1,8 +1,8 @@
 {
-  "name": "docuseal-cloudflare",
+  "name": "docuflare",
   "version": "0.1.0",
   "private": true,
-  "description": "Cloudflare-native port of DocuSeal (Workers + D1 + R2)",
+  "description": "DocuFlare — a Cloudflare-native port of DocuSeal (Workers + D1 + R2)",
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {

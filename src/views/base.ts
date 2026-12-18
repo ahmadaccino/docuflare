@@ -66,7 +66,7 @@ export function formatDateTime(iso: string): string {
 export function docusealBanner(): string {
   return `<a href="/" class="flex justify-center items-center">
   <span class="mr-3">${logoSvg({ width: '50', height: '50' })}</span>
-  <h1 class="text-5xl font-bold text-center">DocuSeal</h1>
+  <h1 class="text-5xl font-bold text-center">DocuFlare</h1>
 </a>`;
 }
 

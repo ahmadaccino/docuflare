@@ -381,10 +381,10 @@ export async function sendTestEmail(env: Env, to: string): Promise<EmailSendResu
   const text = [
     'Hi there,',
     '',
-    `This is a test email from DocuSeal Cloud sent through the "${config.provider}" provider.`,
+    `This is a test email from DocuFlare sent through the "${config.provider}" provider.`,
     'If you received it, email delivery is configured correctly.',
   ].join('\n');
-  return sendEmail(env, { to, subject: 'DocuSeal test email', text }, config);
+  return sendEmail(env, { to, subject: 'DocuFlare test email', text }, config);
 }
 
 async function ownerRecipients(env: Env): Promise<Array<{ email: string; name: string }>> {
