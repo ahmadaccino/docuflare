@@ -86,9 +86,12 @@ function csrfErrorPage(): string {
 }
 
 export const securityMiddleware: MiddlewareHandler<AppBindings> = async (c, next) => {
-  const token = ensureCsrfToken(c);
   const method = c.req.method;
   const path = new URL(c.req.url).pathname;
+  // /mcp authenticates every call with an API token header and never reads cookies, so it neither
+  // needs a CSRF check nor should hand MCP clients a CSRF cookie.
+  const isMcp = path === '/mcp';
+  const token = isMcp ? '' : ensureCsrfToken(c);
 
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
     const contentType = (c.req.header('content-type') ?? '').toLowerCase();
@@ -98,6 +101,7 @@ export const securityMiddleware: MiddlewareHandler<AppBindings> = async (c, next
     // POST, which is a browser form post and must present the double-submit CSRF token.
     const isSignerDecline = /^\/sign\/[^/]+\/decline$/.test(path);
     const exempt =
+      isMcp ||
       path.startsWith('/api/') ||
       ((path.startsWith('/s/') || path.startsWith('/sign/')) && !isSignerDecline) ||
       contentType.includes('application/json');
@@ -125,7 +129,7 @@ export const securityMiddleware: MiddlewareHandler<AppBindings> = async (c, next
   const contentType = res.headers.get('content-type') ?? '';
   let body: BodyInit | null | undefined = res.body;
   const headers = new Headers(res.headers);
-  if (contentType.includes('text/html')) {
+  if (!isMcp && contentType.includes('text/html')) {
     try {
       const html = await res.clone().text();
       const rewritten = injectCsrfIntoHtml(html, token);

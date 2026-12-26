@@ -149,6 +149,8 @@ export interface SignerLink {
   token: string;
   url: string;
   emailStatus: 'sent' | 'not_configured' | 'failed' | 'deferred' | 'skipped';
+  /** Provider message id, when the provider returned one. */
+  messageId?: string;
 }
 
 export type SubmissionStatus = 'pending' | 'completed' | 'declined';

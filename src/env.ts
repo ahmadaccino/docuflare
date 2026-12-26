@@ -16,6 +16,8 @@ export interface Env {
   SEND_EMAIL?: SendEmailBinding;
   /** Verified sender address for the SEND_EMAIL binding. */
   EMAIL_FROM?: string;
+  /** Optional public origin for links created without a triggering request. */
+  APP_URL?: string;
   /** Optional secret used to encrypt stored email provider credentials at rest (AES-GCM). */
   APP_SECRET?: string;
 }

@@ -12,6 +12,7 @@ import {
   type SubmissionRow,
   type SubmitterRow,
 } from './store';
+import { publicOrigin } from './urls';
 import { dispatchWebhooks, serializeSubmissionForWebhook, type WaitUntil } from './webhooks';
 
 export interface FinalizeResult {
@@ -143,6 +144,8 @@ export async function finalizeSubmissionIfComplete(
       status: 'completed',
       createdAt: submission.created_at,
       completedAt,
+      origin: publicOrigin(env, origin),
+      signerToken: list[0]?.token,
     }),
     waitUntil,
   );

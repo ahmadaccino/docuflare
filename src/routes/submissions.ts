@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { FieldValues, SubmissionSummary, TemplateField, TemplateSubmitter } from '@shared/types';
-import { fail, zodMessage, clientMeta, type AppBindings } from '../http';
+import { fail, zodMessage, clientMeta, waitUntilOf, type AppBindings } from '../http';
 import { isRestRequest, requireAuth } from '../middleware';
 import { submissionCreateSchema } from '../schemas';
 import { createSubmission } from '../submission-create';
@@ -172,6 +172,7 @@ submissionRoutes.post('/', async (c) => {
         submitters: submissionInputs,
         origin,
         ...meta,
+        waitUntil: waitUntilOf(c),
       });
       if (!created.ok) return created;
       for (let idx = 0; idx < ordered.length; idx++) {
@@ -264,6 +265,7 @@ submissionRoutes.post('/', async (c) => {
     submitters: parsed.data.submitters,
     origin: new URL(c.req.url).origin,
     ...clientMeta(c),
+    waitUntil: waitUntilOf(c),
   });
   if (!created.ok) return fail(c, created.status, created.error, created.message);
 

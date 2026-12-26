@@ -27,7 +27,8 @@ Conventions for working in this repository (DocuFlare — Cloudflare port of Doc
     available to integrations); `src/compat.ts` translates upstream builder payload shapes to/from
     the stored template shape; `src/signing.ts` is the single owner of signer completion;
     `src/submission-create.ts` is the single owner of submission creation + signing links;
-    `src/documents.ts` owns PDF validation/storage.
+    `src/documents.ts` owns PDF validation/storage; `src/routes/mcp.ts` + `src/mcp/` are the MCP server
+    (`/mcp`, API-token auth only), which reuses those owners.
   - `migrations/` — D1 SQL migrations. Append new numbered files; never edit an applied migration.
     Keep migrations additive on the live instance (never DELETE/DROP/reseed remote data).
   - `tests/` — Vitest unit tests; `scripts/integration.mjs` — JSON API e2e against a running

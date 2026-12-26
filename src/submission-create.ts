@@ -1,6 +1,6 @@
 import type { Env } from './env';
 import type { SignerLink, TemplateField, TemplatePreferences, TemplateSubmitter } from '@shared/types';
-import { trySendSigningEmail } from './email';
+import { sendSigningEmail } from './email';
 import { newId, nowIso, randomToken, safeJsonParse } from './lib';
 import { insertAudit } from './store';
 import { templatePreferences, type DocumentRow, type TemplateRow } from './routes/templates';
@@ -112,6 +112,7 @@ export async function createSubmission(
       status: 'pending',
       createdAt: now,
       completedAt: null,
+      origin: input.origin,
     }),
     input.waitUntil,
   );
@@ -136,12 +137,13 @@ export async function createSubmission(
 
     const deferred = preserveOrder && index > 0;
     let emailStatus: SignerLink['emailStatus'];
+    let messageId: string | undefined;
     if (deferred) {
       emailStatus = 'deferred';
     } else if (!sendEmail) {
       emailStatus = 'skipped';
     } else if (email) {
-      emailStatus = await trySendSigningEmail(env, {
+      const sent = await sendSigningEmail(env, {
         to: email,
         signerName: submitterInput.name,
         submissionName,
@@ -149,6 +151,8 @@ export async function createSubmission(
         message: preferences.message,
         subject: preferences.subject,
       });
+      emailStatus = sent.status;
+      messageId = sent.messageId;
     } else {
       emailStatus = 'not_configured';
     }
@@ -179,6 +183,7 @@ export async function createSubmission(
       token,
       url: link,
       emailStatus,
+      ...(messageId ? { messageId } : {}),
     });
   }
 

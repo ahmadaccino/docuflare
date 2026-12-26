@@ -159,6 +159,110 @@ async function pdfText(bytes) {
   return { pages, pageCount };
 }
 
+async function checkMcp(emails) {
+  const post = (body, headers) =>
+    fetch(`${BASE}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers },
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+    });
+  const bearer = { Authorization: `Bearer ${apiToken}` };
+  const rpc = async (method, params, headers = bearer) => {
+    const res = await post({ jsonrpc: '2.0', id: 1, method, params }, headers);
+    assert(res.status === 200, `MCP ${method}: expected 200, got ${res.status}`);
+    return res.json();
+  };
+  const tool = async (name, args) => {
+    const { result } = await rpc('tools/call', { name, arguments: args });
+    assert(result && !result.isError, `MCP ${name} failed: ${JSON.stringify(result?.content)}`);
+    assert(JSON.stringify(JSON.parse(result.content[0].text)) === JSON.stringify(result.structuredContent), `${name} text matches structuredContent`);
+    return result.structuredContent;
+  };
+
+  const ping = { jsonrpc: '2.0', id: 1, method: 'ping' };
+  assert((await post(ping, {})).status === 401, 'MCP without auth is 401');
+  assert((await post(ping, { Cookie: cookie })).status === 401, 'MCP ignores the browser session cookie');
+  assert((await post(ping, { Authorization: 'Bearer ds_invalid_token_000000000000' })).status === 401, 'MCP bad bearer is 401');
+  assert((await post(ping, { 'X-Auth-Token': 'ds_invalid_token_000000000000' })).status === 401, 'MCP bad X-Auth-Token is 401');
+  assert(JSON.stringify((await rpc('ping')).result) === '{}', 'MCP ping with Bearer');
+  assert(JSON.stringify((await rpc('ping', undefined, { 'X-Auth-Token': apiToken })).result) === '{}', 'MCP ping with X-Auth-Token');
+  ok('MCP auth: 401 without/with bad token, Bearer and X-Auth-Token accepted');
+
+  for (const [asked, expected] of [['2025-06-18', '2025-06-18'], ['2025-03-26', '2025-03-26'], ['2024-11-05', '2024-11-05'], ['1999-01-01', '2025-06-18']]) {
+    const init = await rpc('initialize', { protocolVersion: asked, capabilities: {}, clientInfo: { name: 'it', version: '1' } });
+    assert(init.result.protocolVersion === expected && init.result.serverInfo.name === 'docuflare', `initialize ${asked} -> ${expected}`);
+  }
+  const initialized = await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, bearer);
+  assert(initialized.status === 202 && (await initialized.text()) === '', 'notifications/initialized is 202 with no body');
+  const get = await fetch(`${BASE}/mcp`);
+  assert(get.status === 405 && get.headers.get('allow') === 'POST, DELETE', 'GET /mcp is 405 with Allow');
+  assert((await fetch(`${BASE}/mcp`, { method: 'DELETE' })).status === 204, 'DELETE /mcp is 204');
+  const options = await fetch(`${BASE}/mcp`, { method: 'OPTIONS' });
+  assert(options.status === 204 && options.headers.get('access-control-allow-origin') === '*', 'OPTIONS /mcp is 204 with CORS');
+  assert(options.headers.get('access-control-allow-headers').includes('Authorization'), 'CORS allows Authorization');
+  assert((await rpc('nope')).error.code === -32601, 'unknown method is -32601');
+  assert((await rpc('tools/call', { name: 'nope' })).error.code === -32602, 'unknown tool is -32602');
+  assert((await (await post('{bad', bearer)).json()).error.code === -32700, 'invalid JSON is -32700');
+  ok('MCP protocol: initialize, notifications, methods, CORS and errors');
+
+  const toolNames = (await rpc('tools/list')).result.tools.map((t) => t.name);
+  assert(toolNames.length === 10, `10 MCP tools listed (got ${toolNames.length})`);
+
+  const mailCount = emails.length;
+  const sent = await tool('send_pdf_for_signature', {
+    pdf_base64: Buffer.from(await makeSourcePdf()).toString('base64'),
+    title: 'MCP Agreement',
+    signers: [
+      { name: 'Mia One', email: 'mia@example.com', role: 'Client' },
+      { name: 'Noa Two', email: 'noa@example.com' },
+    ],
+    send_email: false,
+  });
+  assert(sent.submitters.length === 2 && sent.submitters.every((s) => s.email_status === 'skipped' && s.message_id === null), 'two signers, no email');
+  assert(sent.submission_url === `${BASE}/submissions/${sent.submission_id}`, 'submission_url is absolute');
+  assert(emails.length === mailCount, 'send_email false sends nothing');
+  assert((await tool('list_templates', { q: 'MCP Agree' })).templates[0].template_id === sent.template_id, 'list_templates finds it');
+  assert((await tool('list_submissions', { status: 'pending', q: 'noa@example.com' })).submissions[0].submission_id === sent.submission_id, 'list_submissions finds it');
+  ok('MCP send_pdf_for_signature creates a two-signer submission with auto fields');
+
+  for (const submitter of sent.submitters) {
+    const token = submitter.signing_url.split('/sign/')[1];
+    const page = await request(`/api/sign/${token}`, { auth: false, expectStatus: 200 });
+    assert(page.data.fields.length === 2, `${submitter.role} has a signature and a date field`);
+    const values = Object.fromEntries(page.data.fields.map((f) => [f.id, f.type === 'date' ? { text: '2026-12-16' } : { imageDataUrl: makePngDataUrl() }]));
+    await request(`/api/sign/${token}/submit`, { method: 'POST', auth: false, body: { values }, expectStatus: 200 });
+  }
+  const detail = await tool('get_submission', { submission_id: sent.submission_id });
+  assert(detail.status === 'completed' && detail.signers.every((s) => s.signed_at), 'get_submission reports completion');
+  const signed = await tool('get_signed_document', { submission_id: sent.submission_id, include_base64: true });
+  const signedBytes = Buffer.from(signed.pdf_base64, 'base64');
+  assert(signed.size_bytes === signedBytes.length && signedBytes.subarray(0, 5).toString() === '%PDF-', 'signed PDF returned inline');
+  assert((await fetch(detail.signed_document_url)).status === 200, 'signed_document_url downloads');
+  ok('MCP submission can be signed end to end and downloaded');
+
+  const template = await tool('create_template_from_pdf', {
+    pdf_base64: Buffer.from(await makeSourcePdf()).toString('base64'),
+    filename: 'reusable.pdf',
+    roles: ['Client'],
+    fields: [{ type: 'signature', page: 1, x: 0.1, y: 0.8, w: 0.3, h: 0.05 }],
+  });
+  const fromTemplate = await tool('create_submission', { template_id: template.template_id, signers: [{ name: 'Tia', email: 'tia@example.com' }], send_email: false });
+  assert(fromTemplate.submitters[0].role === 'Client', 'create_submission maps the signer to the role');
+  ok('MCP create_template_from_pdf and create_submission work');
+
+  // Subscribed to an event this script never triggers, so nothing is delivered to the placeholder URL.
+  const hook = await tool('create_webhook', { url: 'https://example.com/hook', events: ['submission.expired'] });
+  assert(/^[0-9a-f]{64}$/.test(hook.secret), 'generated secret returned once');
+  const hooks = await tool('list_webhooks', {});
+  assert(hooks.webhooks.some((w) => w.webhook_id === hook.webhook_id), 'list_webhooks includes it');
+  assert(!JSON.stringify(hooks).includes(hook.secret) && !JSON.stringify(hooks).includes('whsec_'), 'list_webhooks hides secrets');
+  await tool('delete_webhook', { webhook_id: hook.webhook_id });
+  assert(!(await tool('list_webhooks', {})).webhooks.some((w) => w.webhook_id === hook.webhook_id), 'webhook deleted');
+  const privateHook = await rpc('tools/call', { name: 'create_webhook', arguments: { url: 'https://127.0.0.1/x' } });
+  assert(privateHook.result.isError === true, 'private webhook host rejected');
+  ok('MCP webhooks: create, list without secrets, delete, private host rejected');
+}
+
 async function main() {
   console.log(`Integration run against ${BASE}`);
 
@@ -313,7 +417,10 @@ async function main() {
   const links = createRes.data.links;
   assert(links.length === 2, 'two signing links created');
   assert(links[0].url.includes('/sign/'), 'signing link points to /sign/<token>');
-  assert(links[0].emailStatus === 'not_configured', 'email is not configured locally -> share manually');
+  // wrangler dev simulates the send_email binding, so the default config reports "sent" without real delivery.
+  const newSubmissionPage = await (await fetch(`${BASE}/templates/${templateId}/submissions/new`, { headers: { Cookie: cookie } })).text();
+  const expectedEmailStatus = newSubmissionPage.includes('Email is not configured yet') ? 'not_configured' : 'sent';
+  assert(links[0].emailStatus === expectedEmailStatus, `signer A email status is ${expectedEmailStatus} (got ${links[0].emailStatus})`);
   assert(links[1].email === null, 'blank email stored as null');
   ok('submission created with two signing links');
   const tokenA = links[0].token;
@@ -521,6 +628,13 @@ async function main() {
   const { createHmac } = await import('node:crypto');
   const expected = createHmac('sha256', webhookSecret).update(`${ts}.${completedEvent.body}`).digest('hex');
   assert(sig === expected, 'webhook HMAC signature verifies against the stored secret');
+  const bodyHmac = createHmac('sha256', webhookSecret).update(completedEvent.body).digest('hex');
+  assert(completedEvent.headers['x-hub-signature-256'] === `sha256=${bodyHmac}`, 'X-Hub-Signature-256 verifies over the raw body');
+  assert(completedEvent.headers['webhook-signature'] === `t=${ts},v1=${expected}`, 'Webhook-Signature shares the timestamp and verifies');
+  const completedData = JSON.parse(completedEvent.body).data;
+  assert(completedData.submission_url === `${BASE}/submissions/${restSubmissionId}`, 'webhook submission_url is absolute');
+  const signedFromWebhook = await fetch(completedData.signed_document_url);
+  assert(signedFromWebhook.status === 200 && signedFromWebhook.headers.get('content-type') === 'application/pdf', 'webhook signed_document_url downloads the PDF without auth');
   const eventTypes = received.map((r) => { try { return JSON.parse(r.body).event_type; } catch { return null; } });
   assert(eventTypes.includes('form.viewed'), 'form.viewed delivered');
   assert(eventTypes.includes('form.completed'), 'form.completed delivered');
@@ -735,6 +849,9 @@ async function main() {
   const otherSignerSubmit = await request(`/api/sign/${multiTokens[1]}/submit`, { method: 'POST', auth: false, body: { values: { 'date-b': { text: '2026-12-16' }, 'check-b': { checked: true } } } });
   isJsonError(otherSignerSubmit, 'declined');
   ok('multi-party decline stops the other party from signing');
+
+  console.log('11. MCP endpoint');
+  await checkMcp(emails);
 
   mailServer.close();
   declineReceiver.close();

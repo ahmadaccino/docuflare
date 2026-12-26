@@ -11,6 +11,7 @@ import {
   type SubmissionRow,
   type SubmitterRow,
 } from './store';
+import { publicOrigin } from './urls';
 import { dispatchWebhooks, serializeSubmitterForWebhook, type WaitUntil } from './webhooks';
 
 export type SignerSubmitResult =
@@ -197,6 +198,7 @@ export async function submitSignerValues(
       email: submitter.email,
       token: submitter.token,
       status: 'completed',
+      origin: publicOrigin(env, input.origin),
     }),
     input.waitUntil,
   );

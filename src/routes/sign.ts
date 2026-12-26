@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { FieldValues, SignPageData } from '@shared/types';
-import { clientMeta, fail, zodMessage, type AppBindings } from '../http';
+import { clientMeta, fail, waitUntilOf, zodMessage, type AppBindings } from '../http';
 import { nowIso, safeJsonParse } from '../lib';
 import { signDeclineSchema, signSubmitSchema } from '../schemas';
 import { declineSubmitter } from '../decline';
@@ -134,6 +134,7 @@ signRoutes.post('/:token/submit', async (c) => {
     ip,
     userAgent,
     origin: new URL(c.req.url).origin,
+    waitUntil: waitUntilOf(c),
   });
   if (!result.ok) {
     return fail(c, result.status, result.error, result.message);
@@ -158,6 +159,7 @@ signRoutes.post('/:token/decline', async (c) => {
     ip,
     userAgent,
     origin: new URL(c.req.url).origin,
+    waitUntil: waitUntilOf(c),
   });
   if (!result.ok) return fail(c, result.status, result.error, result.message);
   return c.json({ ok: true, status: 'declined', decline_reason: parsed.data.reason.trim() || null });

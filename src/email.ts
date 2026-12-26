@@ -351,18 +351,21 @@ export async function sendEmail(
 /* App-level email templates                                           */
 /* ------------------------------------------------------------------ */
 
-export async function trySendSigningEmail(
-  env: Env,
-  input: {
-    to: string;
-    signerName: string;
-    submissionName: string;
-    url: string;
-    message?: string;
-    subject?: string;
-  },
-): Promise<EmailStatus> {
-  if (!(await isEmailConfigured(env))) return 'not_configured';
+export interface SigningEmailInput {
+  to: string;
+  signerName: string;
+  submissionName: string;
+  url: string;
+  message?: string;
+  subject?: string;
+}
+
+export async function trySendSigningEmail(env: Env, input: SigningEmailInput): Promise<EmailStatus> {
+  return (await sendSigningEmail(env, input)).status;
+}
+
+export async function sendSigningEmail(env: Env, input: SigningEmailInput): Promise<EmailSendResult> {
+  if (!(await isEmailConfigured(env))) return { status: 'not_configured' };
   const bodyText = input.message?.trim() || `You have been asked to sign "${input.submissionName}".`;
   const text = [
     `Hi ${input.signerName},`,
@@ -372,12 +375,11 @@ export async function trySendSigningEmail(
     '',
     'If you were not expecting this request you can ignore this email.',
   ].join('\n');
-  const result = await sendEmail(env, {
+  return sendEmail(env, {
     to: input.to,
     subject: input.subject?.trim() || `Please sign: ${input.submissionName}`,
     text,
   });
-  return result.status;
 }
 
 export async function sendTestEmail(env: Env, to: string): Promise<EmailSendResult> {

@@ -1,5 +1,6 @@
 import type { Env } from './env';
 import { base64Encode, bytesToHex, newId, nowIso, safeJsonParse } from './lib';
+import { signedDocumentUrl, signingUrl, submissionUrl } from './urls';
 
 /** Upstream WebhookUrl::EVENTS (subset emitted by this port is listed first). */
 export const WEBHOOK_EVENTS = [
@@ -72,19 +73,39 @@ export async function signWebhookBody(
   return `${timestampSeconds}.${signature}`;
 }
 
+/**
+ * Signature headers for one delivery, all keyed with the webhook's `hmac_secret`:
+ * the upstream DocuSeal header plus GitHub-style and Stripe-style equivalents for generic receivers.
+ */
+export async function webhookSignatureHeaders(
+  secret: string,
+  body: string,
+  timestampSeconds = Math.floor(Date.now() / 1000),
+): Promise<Record<string, string>> {
+  const [timestamped, bodyOnly] = await Promise.all([
+    hmacHex(secret, `${timestampSeconds}.${body}`),
+    hmacHex(secret, body),
+  ]);
+  return {
+    'X-Docuseal-Signature': `${timestampSeconds}.${timestamped}`,
+    'X-Hub-Signature-256': `sha256=${bodyOnly}`,
+    'Webhook-Signature': `t=${timestampSeconds},v1=${timestamped}`,
+  };
+}
+
 async function deliverWebhook(env: Env, row: WebhookUrlRow, eventType: string, data: unknown): Promise<void> {
   const body = JSON.stringify({ event_type: eventType, timestamp: nowIso(), data });
   let status = 'error';
   let responseStatus: number | null = null;
   let responseBody: string | null = null;
   try {
-    const signature = await signWebhookBody(row.hmac_secret, body);
+    const signatures = await webhookSignatureHeaders(row.hmac_secret, body);
     const response = await fetch(row.url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': 'DocuSeal.com Webhook',
-        'X-Docuseal-Signature': signature,
+        ...signatures,
       },
       body,
       signal: AbortSignal.timeout(10000),
@@ -145,6 +166,7 @@ export function serializeSubmitterForWebhook(input: {
   status: string;
   declinedAt?: string | null;
   declineReason?: string | null;
+  origin: string;
 }): Record<string, unknown> {
   return {
     id: input.id,
@@ -157,7 +179,7 @@ export function serializeSubmitterForWebhook(input: {
     status: input.status,
     declined_at: input.declinedAt ?? null,
     decline_reason: input.declineReason ?? null,
-    submission_url: `/sign/${input.token}`,
+    submission_url: signingUrl(input.origin, input.token),
   };
 }
 
@@ -169,6 +191,9 @@ export function serializeSubmissionForWebhook(input: {
   status: string;
   createdAt: string;
   completedAt: string | null;
+  origin: string;
+  /** Any submitter's token; makes the signed PDF link usable without a session once completed. */
+  signerToken?: string;
 }): Record<string, unknown> {
   return {
     id: input.id,
@@ -178,5 +203,8 @@ export function serializeSubmissionForWebhook(input: {
     status: input.status,
     created_at: input.createdAt,
     completed_at: input.completedAt,
+    submission_url: submissionUrl(input.origin, input.id),
+    signed_document_url:
+      input.status === 'completed' && input.signerToken ? signedDocumentUrl(input.origin, input.signerToken) : null,
   };
 }

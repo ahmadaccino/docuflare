@@ -21,7 +21,7 @@ import {
   toUpstreamFields,
 } from '../compat';
 import { storePdfDocument } from '../documents';
-import { clientMeta, type AppBindings } from '../http';
+import { clientMeta, waitUntilOf, type AppBindings } from '../http';
 import { base64Encode, newId, nowIso, randomToken, safeJsonParse } from '../lib';
 import { signerFieldsFor, isSubmitterAllowedToSign, submitSignerValues } from '../signing';
 import { createSubmission } from '../submission-create';
@@ -52,9 +52,9 @@ import {
   generateHmacSecret,
   serializeSubmitterForWebhook,
   webhookEvents,
-  type WaitUntil,
   type WebhookUrlRow,
 } from '../webhooks';
+import { submissionUrl } from '../urls';
 import {
   documentsMeta,
   insertAudit,
@@ -98,15 +98,6 @@ import {
 export const pageRoutes = new Hono<AppBindings>();
 
 const AUTH_PAGE_TITLE = 'DocuFlare | Open Source Document Signing';
-
-function waitUntilOf(c: Context<AppBindings>): WaitUntil | undefined {
-  try {
-    const ctx = c.executionCtx;
-    return (promise: Promise<unknown>) => ctx.waitUntil(promise);
-  } catch {
-    return undefined;
-  }
-}
 
 async function countUsers(env: AppBindings['Bindings']): Promise<number> {
   const row = await env.DB.prepare('SELECT COUNT(*) AS count FROM users').first<{ count: number }>();
@@ -910,7 +901,12 @@ pageRoutes.post('/submissions/:id/archive', async (c) => {
   await c.env.DB.prepare('UPDATE submissions SET archived_at = ? WHERE id = ?')
     .bind(nowIso(), c.req.param('id'))
     .run();
-  dispatchWebhooks(c.env, 'submission.archived', { id: c.req.param('id') }, waitUntilOf(c));
+  dispatchWebhooks(
+    c.env,
+    'submission.archived',
+    { id: c.req.param('id'), submission_url: submissionUrl(new URL(c.req.url).origin, c.req.param('id')) },
+    waitUntilOf(c),
+  );
   return redirectNotice('/submissions', 'Submission has been archived.');
 });
 
@@ -1030,6 +1026,7 @@ async function markSignerOpened(
       email: submitter.email,
       token: submitter.token,
       status: 'opened',
+      origin: new URL(c.req.url).origin,
     }),
     waitUntilOf(c),
   );
@@ -1341,6 +1338,7 @@ pageRoutes.post('/s/:token', async (c) => {
         email: submitter.email,
         token: submitter.token,
         status: submitter.status,
+        origin: new URL(c.req.url).origin,
       }),
       waitUntilOf(c),
     );

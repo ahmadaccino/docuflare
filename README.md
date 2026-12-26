@@ -137,8 +137,11 @@ DocuSeal's signing form, and download a flattened signed PDF with an audit trail
   session-cookie `/api/*` endpoints continue to work.
 - **Webhooks**: `form.viewed`, `form.started`, `form.completed`, `submission.created`,
   `submission.completed`, `submission.archived`, `template.*` events delivered via
-  `ctx.waitUntil(fetch(...))` with an `X-Docuseal-Signature: <ts>.<hmac-sha256>` header; delivery
-  status logged in D1 and shown on the Webhooks settings page.
+  `ctx.waitUntil(fetch(...))` with DocuSeal, GitHub and Stripe style HMAC headers (see
+  [Webhook payloads and signatures](#webhook-payloads-and-signatures)); delivery status logged in D1
+  and shown on the Webhooks settings page.
+- **MCP server**: `/mcp` lets an AI agent send PDFs for signature, track them and manage webhooks (see
+  [MCP server](#mcp-server)).
 - **Security**: login rate limiting (5 failures / 15 min per IP and per email, stored in D1),
   security headers (CSP with `frame-ancestors 'none'`, X-Frame-Options, X-Content-Type-Options,
   Referrer-Policy, Permissions-Policy, HSTS on HTTPS), CSRF double-submit token on all
@@ -196,6 +199,10 @@ src/
     templates.ts   JSON templates API (list/create/detail/update/upload/file)
     submissions.ts JSON submissions API (list/create/detail/download)
     sign.ts        JSON signer API (sign page data, open, upload, submit, final PDF)
+    mcp.ts         MCP Streamable HTTP endpoint (JSON-RPC, auth, CORS)
+  mcp/             MCP tools (tools.ts) and PDF -> template creation (pdf-template.ts)
+  safe-url.ts      https-only, public-host URL guard and capped PDF download
+  urls.ts          Absolute links returned by MCP tools and webhooks
   views/           TypeScript HTML views (layout.ts, pages.ts, base.ts, icons.ts, logo.ts, i18n.ts)
   ui/              Vite entry points: app.js (pages glue + previews), builder.js, sign.js, pdf-preview.js
   compat.ts        Upstream <-> stored template/field/submitter payload translation (builder PUT)
@@ -366,6 +373,93 @@ REST API (also accepts the session cookie; `X-Auth-Token` selects the DocuSeal-s
 `GET/POST /api/templates`, `GET /api/templates/:id`, `GET/POST /api/submissions`,
 `GET /api/submissions/:id`, `GET /api/submitters/:id`.
 
+## MCP server
+
+`https://docuflare.ahmad-096.workers.dev/mcp` is a stateless [MCP](https://modelcontextprotocol.io)
+server over Streamable HTTP. It supports protocol versions `2025-06-18`, `2025-03-26` and `2024-11-05`.
+
+To connect a client, generate a token in **Settings → API**, then give the client the URL and one header:
+
+```json
+{
+  "mcpServers": {
+    "docuflare": {
+      "type": "http",
+      "url": "https://docuflare.ahmad-096.workers.dev/mcp",
+      "headers": { "Authorization": "Bearer <API token>" }
+    }
+  }
+}
+```
+
+`X-Auth-Token: <API token>` works too. There is one token per user: generating a new one revokes the old
+one. The token has the same access as the REST API, so treat it like a password. Browser sessions are not
+accepted on `/mcp`.
+
+```sh
+curl https://docuflare.ahmad-096.workers.dev/mcp \
+  -H "Authorization: Bearer $DOCUFLARE_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
+
+curl https://docuflare.ahmad-096.workers.dev/mcp \
+  -H "Authorization: Bearer $DOCUFLARE_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_pdf_for_signature","arguments":{
+        "pdf_url":"https://example.com/lease.pdf","title":"Lease",
+        "signers":[{"name":"Ada Lovelace","email":"ada@example.com"}],"send_email":false}}}'
+```
+
+| Tool | Inputs | Returns |
+| --- | --- | --- |
+| `send_pdf_for_signature` | `pdf_base64` or `pdf_url`, `signers[{name,email,role?}]`, `filename?`, `title?`, `fields?`, `send_email?`, `order?` | `template_id`, `template_edit_url`, `submission_id`, `submission_url`, `status`, `submitters[{id,name,email,role,signing_url,email_status,message_id}]` |
+| `list_templates` | `q?`, `archived?`, `limit?` | `total`, `templates[]` |
+| `create_template_from_pdf` | `pdf_base64` or `pdf_url`, `roles?`, `fields?`, `filename?`, `title?` | `template_id`, `name`, `page_count`, `builder_url`, `roles`, `field_count` |
+| `create_submission` | `template_id`, `signers`, `name?`, `send_email?`, `order?` | `submission_id`, `submission_url`, `status`, `submitters[]` |
+| `list_submissions` | `status?` (`pending`, `completed`, `declined`), `q?`, `template_id?`, `limit?` | `total`, `submissions[]` with signer statuses |
+| `get_submission` | `submission_id` | Status, `signers[]` (`signing_url`, `signed_at`, `declined_at`, `decline_reason`), `events[]`, `signed_document_url` |
+| `get_signed_document` | `submission_id`, `include_base64?` | `signed_document_url`, `filename`, `size_bytes`, `pdf_base64` (files up to 5 MB) |
+| `list_webhooks` | none | `webhooks[]` with the last delivery; never the secret |
+| `create_webhook` | `url`, `events?`, `secret?` | `webhook_id`, `url`, `events`, `secret` (shown only here) |
+| `delete_webhook` | `webhook_id` | `webhook_id`, `deleted` |
+
+- **Fields** are `{type, role?, page, x, y, w, h, required?, name?, options?}`. `page` starts at 1.
+  Coordinates are fractions of the page (0 to 1) from the top-left corner. Types: `signature`, `initials`,
+  `text`, `date`, `checkbox`, `number`, `select` (needs `options`), `image`, `file`, `stamp`, `phone`.
+- **Automatic fields:** when `send_pdf_for_signature` gets no `fields`, each signer gets a signature and a
+  date in their own row at the bottom of the last page. The PDF content is not inspected, so text already
+  there can end up underneath; pass `fields` for such documents.
+- **Email:** `send_email` defaults to true and only controls signing invitations. Completion and decline
+  notices are sent whenever email is configured. `email_status` is `sent`, `failed`, `deferred` (emailed
+  when the previous signer finishes), `skipped` or `not_configured`.
+- **Order:** `preserved` (the default for `send_pdf_for_signature`) makes signers sign in turn; `random`
+  lets anyone sign at any time. `create_submission` uses the template's setting unless told otherwise.
+- **`pdf_url`** and webhook URLs must be https and must not name a localhost, private or link-local host.
+  Redirects are re-checked. PDFs are limited to 25 MB.
+- **`signed_document_url`** contains a signer's token and opens without signing in. Share it only with
+  people who may see the document.
+
+Bad arguments and failed operations come back as tool results with `isError: true`.
+
+## Webhook payloads and signatures
+
+Every delivery is a JSON POST of `{event_type, timestamp, data}`, signed three ways with the webhook's
+secret (shown in Settings → Webhooks, or returned once by `create_webhook`):
+
+| Header | Value |
+| --- | --- |
+| `X-Docuseal-Signature` | `<unix seconds>.<hex HMAC-SHA256 of "<unix seconds>.<raw body>">` |
+| `Webhook-Signature` | `t=<unix seconds>,v1=<same HMAC as above>` |
+| `X-Hub-Signature-256` | `sha256=<hex HMAC-SHA256 of the raw body>` |
+
+Verify against the raw body, before parsing it. The two timestamped headers also let you reject replays.
+
+- `submission.*` events: `submission_url` is the owner's page. `submission.completed` also has
+  `signed_document_url`, which downloads the PDF without signing in.
+- `form.*` events are about one signer: `submission_url` is that signer's signing link, and
+  `submission_id` can be passed to `get_submission`. The signed PDF does not exist yet when
+  `form.completed` fires, so subscribe to `submission.completed` to know when everyone has signed.
+
+Deliveries are attempted once, with a 10 second timeout.
+
 ## Security notes
 
 - Passwords: PBKDF2-HMAC-SHA256, 100,000 iterations (Workers maximum), random 16-byte salt. The
@@ -390,23 +484,27 @@ REST API (also accepts the session cookie; `X-Auth-Token` selects the DocuSeal-s
   token. JSON `/api/*` requests are protected by CORS preflight; signer `/s/*` routes are
   token-scoped and exempt.
 - API tokens: random `ds_…` tokens stored only as SHA-256 hashes (shown once at generation);
-  `X-Auth-Token` is verified by hash. Webhook deliveries are signed with
-  `X-Docuseal-Signature: <timestamp>.<hex HMAC-SHA256(secret, "timestamp.body")>`.
+  `X-Auth-Token` (and `Authorization: Bearer` on `/mcp`) is verified by hash. `/mcp` never reads
+  cookies, so it is exempt from CSRF checks and allows cross-origin callers. Webhook deliveries are
+  HMAC-signed.
 
 ## Tests
 
-- `npm test` — 30 Vitest tests: PDF flattening for all field types (values land on pages, signature/
+- `npm test` — Vitest tests: the MCP endpoint and tools against real SQLite with the repo's
+  migrations, the URL guard, PDF flattening for all field types (values land on pages, signature/
   image embedded, audit page appended, text extracted back with pdf.js), field validation, schema
   bounds, password hashing, compat options round-trip, login rate limiting, API-token auth, and
   webhook HMAC signing.
 - `node scripts/integration.mjs` — JSON API end-to-end against a fresh running instance:
   bootstrap/lock, login/logout, template + upload, two-signer submission, invalid/forged/duplicate
   submit rejection, final PDF generation, audit events, download, list summaries, plus the
-  DocuSeal-compatible REST API (`X-Auth-Token`) and webhook delivery to a local receiver with HMAC
-  verification.
+  DocuSeal-compatible REST API (`X-Auth-Token`), webhook delivery to a local receiver with HMAC
+  verification, and the MCP endpoint. Works with the default config (`wrangler dev` simulates the
+  `send_email` binding, so nothing is really sent) and with `--var EMAIL_FROM:` (email unconfigured).
 - `BASE_URL=... npx playwright test` — browser flows at 1440×900 and 390×844: setup/sign-in, failed
   login + rate limit, security headers, icon-centering audit, 404 font; all field types placed in the
   builder and filled on the signer page (draw/type/upload) with signed-PDF text + image checks;
-  two-party preserved signing order; template rename/clone/archive/restore/delete/search;
+  two-party preserved signing order (the email test expects an unconfigured start, so run
+  `wrangler dev --var EMAIL_FROM:`); template rename/clone/archive/restore/delete/search;
   submissions filters/search/archive; settings profile/password/API token/webhook; and a mobile
   all-types signer pass. Asserts zero unexpected console/page errors and 4xx/5xx responses.

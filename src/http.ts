@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { ZodError } from 'zod';
 import type { Env } from './env';
+import type { WaitUntil } from './webhooks';
 import type { AuthUser } from '@shared/types';
 
 export interface AppBindings {
@@ -29,4 +30,14 @@ export function clientMeta(c: AppContext): { ip: string | null; userAgent: strin
   const ip = c.req.header('cf-connecting-ip') ?? null;
   const userAgent = c.req.header('user-agent') ?? null;
   return { ip, userAgent };
+}
+
+/** Background-work hook for webhook deliveries; undefined outside a Workers request (unit tests). */
+export function waitUntilOf(c: AppContext): WaitUntil | undefined {
+  try {
+    const ctx = c.executionCtx;
+    return (promise: Promise<unknown>) => ctx.waitUntil(promise);
+  } catch {
+    return undefined;
+  }
 }

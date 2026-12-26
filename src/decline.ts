@@ -3,6 +3,7 @@ import type { SubmitterStatus } from '@shared/types';
 import { isEmailConfigured, sendDeclineNotifications } from './email';
 import { nowIso } from './lib';
 import { insertAudit, type SubmissionRow, type SubmitterRow } from './store';
+import { publicOrigin } from './urls';
 import { dispatchWebhooks, serializeSubmitterForWebhook, type WaitUntil } from './webhooks';
 
 export type DeclineResult =
@@ -78,6 +79,7 @@ export async function declineSubmitter(
       status: 'declined' as SubmitterStatus,
       declinedAt: now,
       declineReason: reason || null,
+      origin: publicOrigin(env, input.origin),
     }),
     input.waitUntil,
   );
