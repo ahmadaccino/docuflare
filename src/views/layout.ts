@@ -178,7 +178,7 @@ ${options.body}
 }
 
 /** Upstream layouts/form.html.erb equivalent (used by the signer form and completed view). */
-export function formPage(options: { title: string; body: string; extraScripts?: string[] }): string {
+export function formPage(options: { title: string; body: string; extraScripts?: string[]; extraHead?: string }): string {
   return `<!DOCTYPE html>
 <html data-theme="docuseal" lang="en">
 <head>
@@ -187,6 +187,7 @@ export function formPage(options: { title: string; body: string; extraScripts?: 
 ${headMeta(options.title)}
 ${cssLinks(ASSETS.sign.css)}
 ${scriptTags([ASSETS.sign.file, ...(options.extraScripts ?? [])])}
+${options.extraHead ?? ''}
 </head>
 <body>
 <main>

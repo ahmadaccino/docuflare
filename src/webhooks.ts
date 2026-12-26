@@ -15,6 +15,8 @@ export const WEBHOOK_EVENTS = [
   'template.created',
   'template.updated',
   'template.archived',
+  'packet.created',
+  'packet.completed',
 ] as const;
 
 export const DEFAULT_WEBHOOK_EVENTS = ['form.viewed', 'form.started', 'form.completed', 'form.declined'];

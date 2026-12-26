@@ -140,6 +140,8 @@ DocuSeal's signing form, and download a flattened signed PDF with an audit trail
   `ctx.waitUntil(fetch(...))` with DocuSeal, GitHub and Stripe style HMAC headers (see
   [Webhook payloads and signatures](#webhook-payloads-and-signatures)); delivery status logged in D1
   and shown on the Webhooks settings page.
+- **Signing packets**: send several documents to the same people with one email and one link; they sign
+  them one after another on the same page (see [Signing packets](#signing-packets)).
 - **MCP server**: `/mcp` lets an AI agent send PDFs for signature, track them and manage webhooks (see
   [MCP server](#mcp-server)).
 - **Security**: login rate limiting (5 failures / 15 min per IP and per email, stored in D1),
@@ -200,6 +202,7 @@ src/
     submissions.ts JSON submissions API (list/create/detail/download)
     sign.ts        JSON signer API (sign page data, open, upload, submit, final PDF)
     mcp.ts         MCP Streamable HTTP endpoint (JSON-RPC, auth, CORS)
+    packets.ts     Packet signing page (/packet/:token) and dashboard page (/packets/:id)
   mcp/             MCP tools (tools.ts) and PDF -> template creation (pdf-template.ts)
   safe-url.ts      https-only, public-host URL guard and capped PDF download
   urls.ts          Absolute links returned by MCP tools and webhooks
@@ -207,6 +210,7 @@ src/
   ui/              Vite entry points: app.js (pages glue + previews), builder.js, sign.js, pdf-preview.js
   compat.ts        Upstream <-> stored template/field/submitter payload translation (builder PUT)
   documents.ts     PDF validation, R2/D1 document storage (shared by upload routes)
+  packets.ts       Signing packets: creation, derived status, completion event
   submission-create.ts Shared submission creation + signing links (API and send form)
   signing.ts       Shared signer completion (validation, audit, finalization)
   finalize.ts      Builds/stores the final signed PDF once all signers complete
@@ -353,6 +357,9 @@ Server-rendered pages and form endpoints (used by the DocuSeal frontend):
 | GET | `/submissions/:id` | Submission detail with document preview, signer cards, event log |
 | GET | `/sign/:token` | Signing form (mounts `<submission-form>`) or completed view |
 | GET | `/sign/:token/completed` | Completed view after signing |
+| GET | `/packet/:token` | One signer's packet: progress, current signing form, final summary (`?document=N` opens one document) |
+| POST | `/packet/:token/documents/:position/decline` | Decline one document, then return to the packet |
+| GET | `/packets/:id` | Packet progress and signed PDFs (login required) |
 | POST | `/s/:token` | Upstream form step/completion endpoint (FormData `values[uuid]`, `completed`) |
 | POST | `/s/:token/upload` | Signature/initials image upload from upstream signature pad |
 | GET | `/s/:token/attachments/:id` | Serve uploaded signature image preview to the form |
@@ -420,6 +427,9 @@ curl https://docuflare.ahmad-096.workers.dev/mcp \
 | `list_webhooks` | none | `webhooks[]` with the last delivery; never the secret |
 | `create_webhook` | `url`, `events?`, `secret?` | `webhook_id`, `url`, `events`, `secret` (shown only here) |
 | `delete_webhook` | `webhook_id` | `webhook_id`, `deleted` |
+| `send_packet_for_signature` | `title`, `documents[{pdf_base64 or pdf_url, filename?, title?, fields?}]` (1 to 20), `signers[{name,email,role?}]` (1 to 20), `send_email?`, `order?` | `packet_id`, `title`, `packet_url`, `status`, `documents[{position,title,template_id,submission_id,submission_url}]`, `signers[{name,email,role,packet_signing_url,email_status,message_id}]` |
+| `get_packet` | `packet_id` | `status`, `completed_documents`, `total_documents`, `signers[]` (`packet_signing_url`, own progress), `documents[]` (`submission_id`, `status`, `signed_document_url`) |
+| `list_packets` | `status?` (`pending`, `completed`, `declined`), `limit?` | `total`, `packets[]` with progress |
 
 - **Fields** are `{type, role?, page, x, y, w, h, required?, name?, options?}`. `page` starts at 1.
   Coordinates are fractions of the page (0 to 1) from the top-left corner. Types: `signature`, `initials`,
@@ -439,6 +449,43 @@ curl https://docuflare.ahmad-096.workers.dev/mcp \
 
 Bad arguments and failed operations come back as tool results with `isError: true`.
 
+## Signing packets
+
+A packet sends several documents to the same people at once. Each signer gets **one email with one link**,
+`/packet/<token>`, and signs the documents in turn on that page:
+
+- The top of the page shows the packet name, "Document 2 of 3", a progress bar and every document's state.
+  Finishing a document opens the next one at the same address, so reloading or reopening the link resumes at
+  the first unfinished document. Signers can also open any document from the list.
+- Declining a document marks only that one as declined and moves on to the next.
+- With `order: "preserved"` (the default), signers take turns on each document. All signers are emailed when
+  the packet is sent; a later signer sees "Awaiting completion by the other party" until it is their turn,
+  and is not emailed again.
+- The last screen lists every document with its own signed PDF download.
+
+Each document is still a normal submission with its own fields, audit trail and signed PDF, so
+`get_submission`, `/submissions` and the `form.*` and `submission.*` webhooks work as usual. Completion and
+decline notices are also still sent per document. Packets are created with the `send_packet_for_signature`
+MCP tool; `/submissions` links each document to its packet page, `/packets/<id>`.
+
+```json
+{
+  "name": "send_packet_for_signature",
+  "arguments": {
+    "title": "New client onboarding",
+    "documents": [
+      { "pdf_url": "https://example.com/w9.pdf", "title": "Form W-9" },
+      { "pdf_url": "https://example.com/nda.pdf", "title": "NDA" }
+    ],
+    "signers": [{ "name": "Ada Lovelace", "email": "ada@example.com" }]
+  }
+}
+```
+
+Packet status comes from its documents: `declined` as soon as any document is declined (even if others are
+still open), `completed` when all are signed, otherwise `pending`. `get_packet` and `list_packets` only show
+packets created by the API token's user. If any document is rejected, nothing is created or sent.
+
 ## Webhook payloads and signatures
 
 Every delivery is a JSON POST of `{event_type, timestamp, data}`, signed three ways with the webhook's
@@ -457,6 +504,14 @@ Verify against the raw body, before parsing it. The two timestamped headers also
 - `form.*` events are about one signer: `submission_url` is that signer's signing link, and
   `submission_id` can be passed to `get_submission`. The signed PDF does not exist yet when
   `form.completed` fires, so subscribe to `submission.completed` to know when everyone has signed.
+- `packet.created`: `id`, `name`, `status`, `created_at`, `packet_url`, `documents[{position,title,submission_id}]`,
+  `signers[{name,email,role}]`.
+- `packet.completed` fires once, when every document in the packet is signed, and never for a packet with a
+  declined document (use `form.declined` for that). Its data is `id`, `name`, `status`, `completed_at` and
+  `documents[{position,title,submission_id,signed_document_url}]`.
+
+Webhooks only receive the events they were created with. `create_webhook` includes `packet.completed` by
+default; add a new webhook to receive it at an address registered earlier.
 
 Deliveries are attempted once, with a 10 second timeout.
 
@@ -495,6 +550,7 @@ Deliveries are attempted once, with a 10 second timeout.
   image embedded, audit page appended, text extracted back with pdf.js), field validation, schema
   bounds, password hashing, compat options round-trip, login rate limiting, API-token auth, and
   webhook HMAC signing.
+  `tests/packets.test.ts` covers signing packets.
 - `node scripts/integration.mjs` — JSON API end-to-end against a fresh running instance:
   bootstrap/lock, login/logout, template + upload, two-signer submission, invalid/forged/duplicate
   submit rejection, final PDF generation, audit events, download, list summaries, plus the

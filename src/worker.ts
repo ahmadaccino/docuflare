@@ -4,6 +4,7 @@ import { templateRoutes } from './routes/templates';
 import { submissionRoutes, submitterRoutes } from './routes/submissions';
 import { signRoutes } from './routes/sign';
 import { mcpRoutes } from './routes/mcp';
+import { packetRoutes } from './routes/packets';
 import { pageRoutes } from './routes/pages';
 import { notFoundPage } from './views/layout';
 import { securityMiddleware, serveStaticAsset } from './security';
@@ -20,6 +21,7 @@ app.route('/api/submissions', submissionRoutes);
 app.route('/api/submitters', submitterRoutes);
 app.route('/api/sign', signRoutes);
 app.route('/mcp', mcpRoutes);
+app.route('/', packetRoutes);
 app.route('/', pageRoutes);
 
 // Vite-built JS/CSS chunks (served from the assets binding).

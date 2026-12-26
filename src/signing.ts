@@ -3,6 +3,7 @@ import type { FieldValues, TemplateField } from '@shared/types';
 import { trySendSigningEmail } from './email';
 import { finalizeSubmissionIfComplete } from './finalize';
 import { nowIso, safeJsonParse } from './lib';
+import { syncPacketForSubmission } from './packets';
 import type { TemplatePreferences } from '@shared/types';
 import { validateSubmitterValues } from './sign-validation';
 import {
@@ -207,6 +208,8 @@ export async function submitSignerValues(
     origin: input.origin,
     waitUntil: input.waitUntil,
   });
+
+  await syncPacketForSubmission(env, submission.id, { origin: input.origin, waitUntil: input.waitUntil });
 
   if (!finalize.completed) {
     await notifyNextSigner(env, submission, input.origin, input.ip, input.userAgent, input.waitUntil);

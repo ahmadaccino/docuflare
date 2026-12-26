@@ -12,6 +12,8 @@ import { esc, escWbr, formatDateTime, formatLongDate, formatShortDate, jsonAttr,
 import { svgIcon } from './icons';
 import { t } from './i18n';
 import { logoSvg } from './logo';
+import { packetBadgeLink } from './packets';
+import type { PacketBadge } from '../packets';
 
 const ROLE_COLORS = [
   'bg-red-500',
@@ -324,6 +326,7 @@ export interface SubmissionCardView {
   archivedAt?: string | null;
   declinedAt?: string | null;
   declineReason?: string | null;
+  packet?: PacketBadge | null;
 }
 
 function downloadLinkButton(href: string, extraClass = ''): string {
@@ -369,6 +372,8 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
     .filter((s) => s.completedAt)
     .sort((a, b) => (a.completedAt! < b.completedAt! ? 1 : -1))[0];
 
+  const packetLink = card.packet ? `<div class="mb-2">${packetBadgeLink(card.packet)}</div>` : '';
+
   const templateBlock = `<a href="/templates/${esc(card.templateId)}/edit" class="px-5 lg:pr-3 py-3 lg:pb-4 group lg:rounded-l-2xl lg:rounded-tr-none rounded-t-2xl flex lg:flex-col justify-between lg:w-52 w-full flex-shrink-0 bg-base-300/60 space-x-2 lg:space-x-0">
   <div>
     <div class="font-medium items-start w-full group-hover:link text-sm flex space-x-1">
@@ -395,6 +400,7 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
   ${templateBlock}
   <div class="w-full min-w-0 flex flex-col md:flex-row space-y-4 md:space-y-0 md:justify-between px-5 md:px-6 pb-5 md:items-center pt-5 relative cursor-pointer">
     <div class="min-w-0">
+      ${packetLink}
       <div class="flex items-center space-x-4">
         <span class="flex flex-col md:flex-row md:items-center gap-3 min-w-0">
           <a href="/submissions/${esc(card.id)}" class="flex z-[1]">
@@ -445,6 +451,7 @@ function submissionCard(card: SubmissionCardView, origin: string): string {
   ${templateBlock}
   <div class="w-full min-w-0 flex flex-col md:flex-row space-y-4 md:space-y-0 md:justify-between px-5 md:px-6 pb-5 md:items-center pt-5 relative cursor-pointer">
     <div class="space-y-1 w-full min-w-0 md:mr-2">
+      ${packetLink}
       <div class="flex flex-col md:flex-row md:items-center gap-3">
         ${
           isCompleted
@@ -767,7 +774,7 @@ function pageOverlay(
     .join('');
 }
 
-export function submissionDetailBody(input: { detail: SubmissionDetail; origin: string }): string {
+export function submissionDetailBody(input: { detail: SubmissionDetail; origin: string; packet?: PacketBadge | null }): string {
   const { detail, origin } = input;
   const pagesHtml: string[] = [];
 
@@ -900,6 +907,7 @@ export function submissionDetailBody(input: { detail: SubmissionDetail; origin: 
     </a>
     <div class="flex items-center gap-3">${topActions}</div>
   </div>
+  ${input.packet ? `<div class="mb-3">${packetBadgeLink(input.packet)}</div>` : ''}
   ${
     detail.status === 'declined'
       ? `<div class="alert alert-error mx-4 mb-4" role="status">
@@ -951,6 +959,12 @@ export interface SignerShellInput {
   documents: DocumentMeta[];
   documentUrlBase?: string;
   completedRedirectUrl?: string;
+  /** Replaces the logo banner, e.g. with packet progress. */
+  header?: string;
+  /** Tailwind `top-*` class keeping the title row below a sticky `header`. */
+  stickyOffsetClass?: string;
+  /** Decline form target; defaults to this signer's own decline route. */
+  declineAction?: string;
   dryRun?: boolean;
 }
 
@@ -977,8 +991,8 @@ export function signerBody(input: SignerShellInput): string {
   <div id="scrollbox">
     <div id="sr_only_content"></div>
     <div class="mx-auto block pb-72" style="max-width: 1000px">
-      <div class="flex mt-4">${docusealBanner()}</div>
-      <header id="signing_form_header" class="sticky min-[1230px]:static top-0 z-50 bg-base-100 py-2 px-2 flex items-center md:-mx-[8px]" style="margin-bottom: -16px">
+      ${input.header ?? `<div class="flex mt-4">${docusealBanner()}</div>`}
+      <header id="signing_form_header" class="sticky min-[1230px]:static ${input.stickyOffsetClass ?? 'top-0'} z-50 bg-base-100 py-2 px-2 flex items-center md:-mx-[8px]" style="margin-bottom: -16px">
         <h1 class="text-xl md:text-2xl font-medium focus:text-clip" style="width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(input.submissionName)}</h1>
         <div class="flex items-center gap-2 group" style="margin-left: 20px; flex-shrink: 0">
           ${
@@ -1024,7 +1038,7 @@ export function signerBody(input: SignerShellInput): string {
         data-remember-signature="false"
         data-dry-run="${input.dryRun ? 'true' : 'false'}"
         data-expand="null"
-        data-scroll-padding="-110px"
+        data-scroll-padding="${input.header ? '-186px' : '-110px'}"
         data-language="en"
       ></submission-form>
     </div>
@@ -1041,7 +1055,7 @@ ${
         <button class="text-xl cursor-pointer w-6 h-6" aria-label="${esc(t('close'))}">&times;</button>
       </form>
     </div>
-    <form method="post" action="/sign/${esc(input.token)}/decline">
+    <form method="post" action="${esc(input.declineAction ?? `/sign/${input.token}/decline`)}">
       <div class="form-control mt-4">
         <label class="label justify-center" for="decline_reason_input">${esc(t('notify_the_sender_with_the_reason_you_declined'))}</label>
         <textarea name="reason" id="decline_reason_input" class="base-input w-full py-2 h-40" dir="auto" placeholder="${esc(t('provide_a_reason'))}" style="height: 200px" rows="10"></textarea>
@@ -1058,48 +1072,57 @@ ${
 }`;
 }
 
-export function declinedBody(input: { submissionName: string; declinedAt: string | null }): string {
+/** Rounded document card with one status line; `subtitleHtml` must already be escaped. */
+function statusCard(title: string, subtitleHtml: string): string {
+  return `<div class="flex items-center bg-base-200 rounded-xl p-4 mb-4">
+        <div class="flex items-center min-w-0">
+          <div class="mr-3 flex-shrink-0">${svgIcon('writing_sign', 'w-10 h-10')}</div>
+          <div dir="auto" class="min-w-0 break-words">
+            <p class="text-lg font-bold mb-1">${esc(title)}</p>
+            <p class="text-sm">${subtitleHtml}</p>
+          </div>
+        </div>
+      </div>`;
+}
+
+export function declinedCard(input: { submissionName: string; declinedAt: string | null }): string {
+  return statusCard(
+    input.submissionName,
+    input.declinedAt
+      ? t('form_has_been_declined_on_html', { time: formatLongDate(input.declinedAt) })
+      : esc(t('form_has_been_declined')),
+  );
+}
+
+export function awaitingCard(input: { submissionName: string }): string {
+  return statusCard(input.submissionName, esc(t('awaiting_completion_by_the_other_party')));
+}
+
+export function completedCard(input: { submissionName: string; completedAt: string | null }): string {
+  return statusCard(
+    input.submissionName,
+    esc(input.completedAt ? t('signed_on_time', { time: formatLongDate(input.completedAt) }) : t('completed')),
+  );
+}
+
+function statusPage(card: string): string {
   return `<div class="max-w-md mx-auto px-2 mt-12 mb-4">
   <div class="space-y-6 mx-auto">
     <div class="space-y-6">
       <div class="flex items-center justify-center">${docusealBanner()}</div>
-      <div class="flex items-center bg-base-200 rounded-xl p-4 mb-4">
-        <div class="flex items-center">
-          <div class="mr-3">${svgIcon('writing_sign', 'w-10 h-10')}</div>
-          <div dir="auto">
-            <p class="text-lg font-bold mb-1">${esc(input.submissionName)}</p>
-            <p class="text-sm">${
-              input.declinedAt
-                ? t('form_has_been_declined_on_html', { time: formatLongDate(input.declinedAt) })
-                : esc(t('form_has_been_declined'))
-            }</p>
-          </div>
-        </div>
-      </div>
+      ${card}
     </div>
   </div>
 </div>
 ${poweredBy('/start')}`;
 }
 
+export function declinedBody(input: { submissionName: string; declinedAt: string | null }): string {
+  return statusPage(declinedCard(input));
+}
+
 export function awaitingBody(input: { submissionName: string }): string {
-  return `<div class="max-w-md mx-auto px-2 mt-12 mb-4">
-  <div class="space-y-6 mx-auto">
-    <div class="space-y-6">
-      <div class="flex items-center justify-center">${docusealBanner()}</div>
-      <div class="flex items-center bg-base-200 rounded-xl p-4 mb-4">
-        <div class="flex items-center">
-          <div class="mr-3">${svgIcon('writing_sign', 'w-10 h-10')}</div>
-          <div dir="auto">
-            <p class="text-lg font-bold mb-1">${esc(input.submissionName)}</p>
-            <p class="text-sm">${esc(t('awaiting_completion_by_the_other_party'))}</p>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
-${poweredBy('/start')}`;
+  return statusPage(awaitingCard(input));
 }
 
 export function completedBody(input: {
@@ -1114,19 +1137,7 @@ export function completedBody(input: {
   <div class="space-y-6 mx-auto">
     <div class="space-y-6">
       <div class="flex items-center justify-center">${docusealBanner()}</div>
-      <div class="flex items-center bg-base-200 rounded-xl p-4 mb-4">
-        <div class="flex items-center">
-          <div class="mr-3">${svgIcon('writing_sign', 'w-10 h-10')}</div>
-          <div>
-            <p dir="auto" class="text-lg font-bold mb-1">${esc(input.submissionName)}</p>
-            <p dir="auto" class="text-sm">${
-              input.completedAt
-                ? esc(t('signed_on_time', { time: formatLongDate(input.completedAt) }))
-                : esc(t('completed'))
-            }</p>
-          </div>
-        </div>
-      </div>
+      ${completedCard(input)}
     </div>
     <div>
       ${

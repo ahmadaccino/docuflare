@@ -2,6 +2,7 @@ import type { Env } from './env';
 import type { SubmitterStatus } from '@shared/types';
 import { isEmailConfigured, sendDeclineNotifications } from './email';
 import { nowIso } from './lib';
+import { syncPacketForSubmission } from './packets';
 import { insertAudit, type SubmissionRow, type SubmitterRow } from './store';
 import { publicOrigin } from './urls';
 import { dispatchWebhooks, serializeSubmitterForWebhook, type WaitUntil } from './webhooks';
@@ -83,6 +84,8 @@ export async function declineSubmitter(
     }),
     input.waitUntil,
   );
+
+  await syncPacketForSubmission(env, submission.id, { origin: input.origin, waitUntil: input.waitUntil });
 
   if (input.origin) {
     try {

@@ -78,6 +78,7 @@ mcpRoutes.post('/', async (c) => {
 
   const context: ToolContext = {
     env: c.env,
+    userId: user.id,
     origin: new URL(c.req.url).origin,
     ...clientMeta(c),
     waitUntil: waitUntilOf(c),
@@ -145,7 +146,8 @@ async function handleMessage(context: ToolContext, message: unknown): Promise<Rp
           capabilities: { tools: {} },
           serverInfo: SERVER_INFO,
           instructions:
-            'Send PDFs for signature and track them. Use send_pdf_for_signature for a one-off document. ' +
+            'Send PDFs for signature and track them. Use send_pdf_for_signature for a one-off document ' +
+            'and send_packet_for_signature to send several documents with one email and one link. ' +
             'Use create_webhook to be told when a document is signed or declined instead of polling get_submission.',
         },
       };

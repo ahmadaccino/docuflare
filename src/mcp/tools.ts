@@ -4,11 +4,18 @@ import type { Env } from '../env';
 import { zodMessage } from '../http';
 import { base64Encode, bytesToHex, newId, nowIso, safeJsonParse } from '../lib';
 import { deleteTemplateCascade } from '../maintenance';
+import {
+  countCompleted,
+  createPacket,
+  listPackets,
+  loadPacket,
+  packetDocumentUrl,
+} from '../packets';
 import type { TemplateRow } from '../routes/templates';
 import { parsePublicHttpsUrl } from '../safe-url';
 import { loadSubmissionBundle, type SubmissionRow, type SubmitterRow } from '../store';
 import { createSubmission } from '../submission-create';
-import { signedDocumentUrl, signingUrl, submissionUrl, templateEditUrl } from '../urls';
+import { packetSigningUrl, packetUrl, signedDocumentUrl, signingUrl, submissionUrl, templateEditUrl } from '../urls';
 import {
   DEFAULT_WEBHOOK_EVENTS,
   WEBHOOK_EVENTS,
@@ -29,6 +36,8 @@ import {
 
 export interface ToolContext {
   env: Env;
+  /** Owner of the API token; packets are only visible to the user who created them. */
+  userId: string;
   origin: string;
   ip: string | null;
   userAgent: string | null;
@@ -51,8 +60,8 @@ interface Tool {
 
 /** Largest signed PDF returned inline; bigger files are available through signed_document_url. */
 const MAX_INLINE_PDF_BYTES = 5 * 1024 * 1024;
-/** The MCP default adds submission.completed: it is the event that carries the signed document link. */
-const MCP_DEFAULT_EVENTS = [...DEFAULT_WEBHOOK_EVENTS, 'submission.completed'];
+/** The MCP default adds the completion events: they carry the signed document links. */
+const MCP_DEFAULT_EVENTS = [...DEFAULT_WEBHOOK_EVENTS, 'submission.completed', 'packet.completed'];
 
 /* ------------------------------------------------------------------ */
 /* Input validation (zod) and the matching advertised JSON Schemas      */
@@ -597,7 +606,7 @@ const TOOLS: Record<string, Tool> = {
           minItems: 1,
           items: { type: 'string', enum: WEBHOOK_EVENTS },
           default: MCP_DEFAULT_EVENTS,
-          description: 'submission.completed fires when everyone has signed and includes signed_document_url.',
+          description: 'submission.completed fires when everyone has signed a document and includes signed_document_url. packet.completed fires once every document in a packet is signed.',
         },
         secret: { type: 'string', minLength: 16, maxLength: 256, description: 'Signing secret. Generated when omitted.' },
       },
@@ -639,6 +648,170 @@ const TOOLS: Record<string, Tool> = {
       await env.DB.prepare('DELETE FROM webhook_events WHERE webhook_id = ?').bind(args.webhook_id).run();
       await env.DB.prepare('DELETE FROM webhook_urls WHERE id = ?').bind(args.webhook_id).run();
       return { webhook_id: args.webhook_id, deleted: true };
+    },
+  }),
+
+  send_packet_for_signature: defineTool({
+    title: 'Send packet for signature',
+    description:
+      'Send 1 to 20 PDFs to the same people as one packet. Each signer gets one email and one link, and signs the documents one after another on the same page. Every document keeps its own signed PDF. Without fields, a signature and date are placed for each signer at the bottom of the last page of that document.',
+    inputSchema: objectSchema(
+      {
+        title: { type: 'string', maxLength: 120, description: 'Packet name shown to signers, e.g. "Onboarding documents".' },
+        documents: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          description: 'Documents in the order they should be signed. The whole request must stay under about 34 MB; use pdf_url for large files.',
+          items: objectSchema({
+            ...pdfJson,
+            fields: fieldsJson('Where signers fill in this document. Omit to place a signature and date per signer automatically.'),
+          }),
+        },
+        signers: signersJson,
+        send_email: {
+          type: 'boolean',
+          default: true,
+          description:
+            'Email each signer one packet link. When false, share the returned packet_signing_url yourself. Completion and decline notices are still emailed per document when email is configured.',
+        },
+        order: {
+          ...orderJson('"preserved": on each document, signers sign one after another in the given order. "random": anyone can sign at any time.'),
+          default: 'preserved',
+        },
+      },
+      ['title', 'documents', 'signers'],
+    ),
+    annotations: SENDS,
+    schema: z
+      .object({
+        title: z.string().trim().min(1).max(120),
+        documents: z.array(z.object({ ...pdfSource, fields }).strict()).min(1).max(20),
+        signers,
+        send_email: z.boolean().default(true),
+        order: order.default('preserved'),
+      })
+      .strict(),
+    run: async (context, args) => {
+      const { env, origin } = context;
+      const roleNames = args.signers.map((item) => item.role);
+      const labels = buildRoles(roleNames).map((role) => role.role);
+      const templates: Array<{ templateId: string; title: string; roleIds: string[] }> = [];
+      try {
+        // Every PDF is checked before the first submission exists, so a bad one announces nothing.
+        for (const [index, document] of args.documents.entries()) {
+          const roles = buildRoles(roleNames);
+          const template = await createTemplateFromPdf(env, document, roles, (stored) => {
+            const placed = document.fields ? placeFields(document.fields, roles, stored) : autoPlaceFields(roles, stored);
+            assertEveryRoleHasField(roles, placed);
+            return placed;
+          }).catch((error: unknown) => {
+            throw error instanceof ToolError ? new ToolError(`documents.${index}: ${error.message}`) : error;
+          });
+          templates.push({ templateId: template.id, title: template.name, roleIds: roles.map((role) => role.id) });
+        }
+        const { packet, emails } = await createPacket(env, {
+          name: args.title,
+          createdBy: context.userId,
+          documents: templates,
+          signers: args.signers.map((item, index) => ({ name: item.name, email: item.email, role: labels[index]! })),
+          signingOrder: args.order === 'preserved' ? 'preserved' : 'any',
+          sendEmail: args.send_email,
+          origin,
+          ip: context.ip,
+          userAgent: context.userAgent,
+          waitUntil: context.waitUntil,
+        });
+        return {
+          packet_id: packet.id,
+          title: packet.name,
+          packet_url: packetUrl(origin, packet.id),
+          status: packet.status,
+          documents: packet.documents.map((document, index) => ({
+            position: document.position,
+            title: document.title,
+            template_id: templates[index]!.templateId,
+            submission_id: document.submissionId,
+            submission_url: submissionUrl(origin, document.submissionId),
+          })),
+          signers: packet.signers.map((item) => ({
+            name: item.name,
+            email: item.email,
+            role: item.role,
+            packet_signing_url: packetSigningUrl(origin, item.token),
+            email_status: emails.get(item.id)?.status ?? 'skipped',
+            message_id: emails.get(item.id)?.messageId ?? null,
+          })),
+        };
+      } catch (error) {
+        // Deleting a template also deletes the submissions made from it.
+        for (const template of templates) await deleteTemplateCascade(env, template.templateId);
+        throw error;
+      }
+    },
+  }),
+
+  get_packet: defineTool({
+    title: 'Get packet',
+    description:
+      'Get one packet: status, progress, each signer with their packet link, and each document with signed_document_url once everyone has signed it. A packet is "declined" as soon as any of its documents is declined.',
+    inputSchema: objectSchema({ packet_id: { type: 'string' } }, ['packet_id']),
+    annotations: READ_ONLY,
+    schema: z.object({ packet_id: id }).strict(),
+    run: async ({ env, origin, userId }, args) => {
+      const packet = await loadPacket(env, args.packet_id);
+      if (!packet || packet.createdBy !== userId) throw new ToolError('Packet not found');
+      return {
+        packet_id: packet.id,
+        title: packet.name,
+        packet_url: packetUrl(origin, packet.id),
+        status: packet.status,
+        completed_documents: countCompleted(packet.documents),
+        total_documents: packet.documents.length,
+        created_at: packet.createdAt,
+        completed_at: packet.completedAt,
+        signers: packet.signers.map((item) => ({
+          name: item.name,
+          email: item.email,
+          role: item.role,
+          status: item.status,
+          packet_signing_url: packetSigningUrl(origin, item.token),
+          completed_documents: item.items.filter((entry) => entry.state === 'completed').length,
+          total_documents: item.items.length,
+        })),
+        documents: packet.documents.map((document) => ({
+          position: document.position,
+          title: document.title,
+          submission_id: document.submissionId,
+          submission_url: submissionUrl(origin, document.submissionId),
+          status: document.status,
+          signed_document_url: packetDocumentUrl(packet, document, origin),
+        })),
+      };
+    },
+  }),
+
+  list_packets: defineTool({
+    title: 'List packets',
+    description: 'List signing packets with their status and progress, newest first.',
+    inputSchema: objectSchema({ status: { type: 'string', enum: ['pending', 'completed', 'declined'] }, limit: limitJson }),
+    annotations: READ_ONLY,
+    schema: z.object({ status: z.enum(['pending', 'completed', 'declined']).optional(), limit }).strict(),
+    run: async ({ env, origin, userId }, args) => {
+      const { total, packets } = await listPackets(env, { userId, status: args.status, limit: args.limit });
+      return {
+        total,
+        packets: packets.map((packet) => ({
+          packet_id: packet.id,
+          title: packet.name,
+          packet_url: packetUrl(origin, packet.id),
+          status: packet.status,
+          completed_documents: packet.completed_documents,
+          total_documents: packet.total_documents,
+          created_at: packet.created_at,
+          completed_at: packet.completed_at,
+        })),
+      };
     },
   }),
 };

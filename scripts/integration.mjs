@@ -159,6 +159,55 @@ async function pdfText(bytes) {
   return { pages, pageCount };
 }
 
+const waitFor = async (predicate, timeout = 10000) => {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const found = predicate();
+    if (found) return found;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return null;
+};
+
+/** Two documents, one signer, one email: signs both over HTTP and follows the packet page. */
+async function checkPackets(tool, emails) {
+  const pdf_base64 = Buffer.from(await makeSourcePdf()).toString('base64');
+  const packetMail = () => emails.filter((e) => e.body.to === 'packet@example.com');
+  const sent = await tool('send_packet_for_signature', {
+    title: 'Onboarding packet',
+    documents: [{ pdf_base64, title: 'Form W-9' }, { pdf_base64, title: 'NDA' }],
+    signers: [{ name: 'Pia Packet', email: 'packet@example.com' }],
+  });
+  const signer = sent.signers[0];
+  const url = signer.packet_signing_url;
+  if (signer.email_status === 'sent') {
+    if (emails.length > 0) {
+      await waitFor(() => packetMail().length > 0);
+      assert(packetMail().length === 1, `one packet email, got ${packetMail().length}`);
+      const text = String(packetMail()[0].body.text);
+      assert(text.includes(url) && text.includes('1. Form W-9') && text.includes('2. NDA') && !text.includes('/sign/'), 'email lists documents with only the packet link');
+    }
+  }
+  const page = async () => (await fetch(url)).text();
+  assert((await page()).includes('Document 1 of 2'), 'packet opens on document 1');
+  for (const [index, document] of sent.documents.entries()) {
+    const { signers } = await tool('get_submission', { submission_id: document.submission_id });
+    const token = signers[0].signing_url.split('/sign/')[1];
+    const data = (await request(`/api/sign/${token}`, { auth: false, expectStatus: 200 })).data;
+    const values = Object.fromEntries(data.fields.map((f) => [f.id, f.type === 'date' ? { text: '2026-12-16' } : { imageDataUrl: makePngDataUrl() }]));
+    await request(`/api/sign/${token}/submit`, { method: 'POST', auth: false, body: { values }, expectStatus: 200 });
+    if (index === 0) assert((await page()).includes('Document 2 of 2'), 'packet resumes on document 2');
+  }
+  assert((await page()).split('Download signed PDF:').length === 3, 'summary offers both signed PDFs');
+  const packet = await tool('get_packet', { packet_id: sent.packet_id });
+  assert(packet.status === 'completed' && packet.completed_at && packet.completed_documents === 2, 'packet completed');
+  for (const document of packet.documents) assert((await fetch(document.signed_document_url)).status === 200, 'packet PDF downloads');
+  assert((await tool('list_packets', { status: 'completed' })).packets.some((p) => p.packet_id === sent.packet_id), 'list_packets finds it');
+  assert((await fetch(`${BASE}/packet/nonexistent`)).status === 404, 'unknown packet is 404');
+  assert((await fetch(`${BASE}/packets/${sent.packet_id}`, { redirect: 'manual' })).status === 302, 'dashboard packet page needs login');
+  ok(`MCP packet: one invitation (${signer.email_status}), same-page progress, completion and downloads`);
+}
+
 async function checkMcp(emails) {
   const post = (body, headers) =>
     fetch(`${BASE}/mcp`, {
@@ -206,7 +255,7 @@ async function checkMcp(emails) {
   ok('MCP protocol: initialize, notifications, methods, CORS and errors');
 
   const toolNames = (await rpc('tools/list')).result.tools.map((t) => t.name);
-  assert(toolNames.length === 10, `10 MCP tools listed (got ${toolNames.length})`);
+  assert(toolNames.length === 13, `13 MCP tools listed (got ${toolNames.length})`);
 
   const mailCount = emails.length;
   const sent = await tool('send_pdf_for_signature', {
@@ -239,6 +288,8 @@ async function checkMcp(emails) {
   assert(signed.size_bytes === signedBytes.length && signedBytes.subarray(0, 5).toString() === '%PDF-', 'signed PDF returned inline');
   assert((await fetch(detail.signed_document_url)).status === 200, 'signed_document_url downloads');
   ok('MCP submission can be signed end to end and downloaded');
+
+  await checkPackets(tool, emails);
 
   const template = await tool('create_template_from_pdf', {
     pdf_base64: Buffer.from(await makeSourcePdf()).toString('base64'),
@@ -652,15 +703,6 @@ async function main() {
     });
   });
   await new Promise((resolve) => mailServer.listen(8798, '127.0.0.1', resolve));
-  const waitFor = async (predicate, timeout = 10000) => {
-    const deadline = Date.now() + timeout;
-    while (Date.now() < deadline) {
-      const found = predicate();
-      if (found) return found;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    return null;
-  };
 
   const sendPageHtml = await (await fetch(`${BASE}/templates/${restTemplateId}/submissions/new`, { headers: { Cookie: cookie } })).text();
   const sendEmailInput = /<input[^>]*name="send_email"[^>]*>/.exec(sendPageHtml)?.[0] ?? '';

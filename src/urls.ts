@@ -19,6 +19,14 @@ export function signingUrl(origin: string, token: string): string {
   return `${origin}/sign/${token}`;
 }
 
+export function packetUrl(origin: string, packetId: string): string {
+  return `${origin}/packets/${packetId}`;
+}
+
+export function packetSigningUrl(origin: string, token: string): string {
+  return `${origin}/packet/${token}`;
+}
+
 /** Token-scoped download of the final signed PDF; needs no session or API token. */
 export function signedDocumentUrl(origin: string, token: string): string {
   return `${origin}/api/sign/${token}/document/final`;

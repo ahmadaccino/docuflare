@@ -153,6 +153,9 @@ describe('MCP transport', () => {
       'list_webhooks',
       'create_webhook',
       'delete_webhook',
+      'send_packet_for_signature',
+      'get_packet',
+      'list_packets',
     ]);
     for (const item of tools) {
       expect(item.description).toBeTruthy();

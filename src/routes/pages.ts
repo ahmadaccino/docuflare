@@ -34,7 +34,7 @@ import {
   maskSecret,
   saveEmailSettings,
   sendTestEmail,
-  trySendSigningEmail,
+  sendSigningEmail,
   type EmailProvider,
 } from '../email';
 import { deleteSubmissionCascade, deleteTemplateCascade } from '../maintenance';
@@ -54,6 +54,7 @@ import {
   webhookEvents,
   type WebhookUrlRow,
 } from '../webhooks';
+import { emailPacketSigner, packetBadges, packetSignerForSubmitter } from '../packets';
 import { submissionUrl } from '../urls';
 import {
   documentsMeta,
@@ -91,6 +92,7 @@ import {
   templatePreviewBody,
   templatesDashboardBody,
   type SubmissionCardSubmitter,
+  type SignerShellInput,
   type SubmissionCardView,
   type WebhookView,
 } from '../views/pages';
@@ -803,11 +805,10 @@ async function renderSubmissionsList(c: Context<AppBindings>, user: NonNullable<
 
   const submittersBySubmission = new Map<string, SubmissionCardSubmitter[]>();
   if (rows.length > 0) {
-    const placeholders = rows.map(() => '?').join(',');
     const submitterResult = await c.env.DB.prepare(
-      `SELECT * FROM submitters WHERE submission_id IN (${placeholders}) ORDER BY created_at ASC, rowid ASC`,
+      `SELECT * FROM submitters WHERE submission_id IN (SELECT value FROM json_each(?)) ORDER BY created_at ASC, rowid ASC`,
     )
-      .bind(...rows.map((row) => row.id))
+      .bind(JSON.stringify(rows.map((row) => row.id)))
       .all<SubmitterRow>();
     for (const submitter of submitterResult.results ?? []) {
       const list = submittersBySubmission.get(submitter.submission_id) ?? [];
@@ -827,6 +828,7 @@ async function renderSubmissionsList(c: Context<AppBindings>, user: NonNullable<
     }
   }
 
+  const packets = await packetBadges(c.env, rows.map((row) => row.id));
   const cards: SubmissionCardView[] = rows.map((row) => ({
     id: row.id,
     templateId: row.template_id,
@@ -839,6 +841,7 @@ async function renderSubmissionsList(c: Context<AppBindings>, user: NonNullable<
     archivedAt: row.archived_at ?? null,
     declinedAt: row.declined_at ?? null,
     declineReason: row.decline_reason ?? null,
+    packet: packets.get(row.id) ?? null,
   }));
 
   return c.html(
@@ -882,12 +885,13 @@ pageRoutes.get('/submissions/:id', async (c) => {
   const bundle = await loadSubmissionBundle(c.env, c.req.param('id'));
   if (!bundle) return c.html(notFoundPage(), 404);
   const detail = toSubmissionDetail(bundle.submission, bundle.submitters, bundle.events);
+  const packet = (await packetBadges(c.env, [detail.id])).get(detail.id) ?? null;
   return c.html(
     standardPage({
       title: 'DocuFlare',
       user,
       path: '/submissions',
-      body: submissionDetailBody({ detail, origin: new URL(c.req.url).origin }),
+      body: submissionDetailBody({ detail, packet, origin: new URL(c.req.url).origin }),
       flash: queryFlash(c),
     }),
   );
@@ -944,14 +948,18 @@ pageRoutes.post('/submissions/:id/submitters/:sid/resend', async (c) => {
   }
   const origin = new URL(c.req.url).origin;
   const preferences = safeJsonParse<TemplatePreferences>(bundle.submission.preferences_json ?? '{}', {});
-  const emailStatus = await trySendSigningEmail(c.env, {
-    to: submitter.email,
-    signerName: submitter.name,
-    submissionName: bundle.submission.name,
-    url: `${origin}/sign/${submitter.token}`,
-    subject: preferences.subject,
-    message: preferences.message,
-  });
+  // A packet signer only ever gets the packet link, never links to its separate documents.
+  const packetSigner = await packetSignerForSubmitter(c.env, submitter.id);
+  const { status: emailStatus } = packetSigner
+    ? await emailPacketSigner(c.env, packetSigner.packet, packetSigner.signer, origin)
+    : await sendSigningEmail(c.env, {
+        to: submitter.email,
+        signerName: submitter.name,
+        submissionName: bundle.submission.name,
+        url: `${origin}/sign/${submitter.token}`,
+        subject: preferences.subject,
+        message: preferences.message,
+      });
   await insertAudit(c.env, {
     submissionId: id,
     submitterId: submitter.id,
@@ -981,7 +989,7 @@ pageRoutes.post('/submissions/:id/submitters/:sid/resend', async (c) => {
 /* Signer flow (upstream submit_form + `submission-form` Vue app)      */
 /* ------------------------------------------------------------------ */
 
-async function loadSignerByToken(
+export async function loadSignerByToken(
   env: AppBindings['Bindings'],
   token: string,
 ): Promise<{ submitter: SubmitterRow; submission: SubmissionRow } | null> {
@@ -996,7 +1004,7 @@ async function loadSignerByToken(
   return { submitter, submission };
 }
 
-async function markSignerOpened(
+export async function markSignerOpened(
   c: Context<AppBindings>,
   submission: SubmissionRow,
   submitter: SubmitterRow,
@@ -1089,31 +1097,19 @@ pageRoutes.post('/sign/:token/decline', async (c) => {
   return c.redirect(`/sign/${token}`, 303);
 });
 
-pageRoutes.get('/sign/:token', async (c) => {
-  const token = c.req.param('token');
-  const loaded = await loadSignerByToken(c.env, token);
-  if (!loaded) return c.html(notFoundPage(), 404);
-  const { submission } = loaded;
-  let { submitter } = loaded;
-
-  if (submitter.status === 'completed') {
-    return completedPageResponse(c, token, submission, submitter);
-  }
-  if (submitter.status === 'declined' || submission.status === 'declined') {
-    return declinedPageResponse(c, submission, submitter);
-  }
-
-  submitter = await markSignerOpened(c, submission, submitter);
-
-  if (!(await isSubmitterAllowedToSign(c.env, submission, submitter))) {
-    return c.html(formPage({ title: submission.name, body: awaitingBody({ submissionName: submission.name }) }));
-  }
-
+/** The signing form for one submitter, shared by the single-document page and signing packets. */
+export async function signerFormBody(
+  env: AppBindings['Bindings'],
+  submission: SubmissionRow,
+  submitter: SubmitterRow,
+  overrides: Pick<SignerShellInput, 'header' | 'stickyOffsetClass' | 'completedRedirectUrl' | 'declineAction'> = {},
+): Promise<string> {
+  const { token } = submitter;
   const ownFields = signerFieldsFor(submission, submitter);
   const docs = snapshotDocuments(submission);
   const storedValues = safeJsonParse<FieldValues>(submitter.values_json, {});
 
-  const attachmentRows = await loadSubmissionAttachments(c.env, submission.id);
+  const attachmentRows = await loadSubmissionAttachments(env, submission.id);
   const ownAttachmentRows = attachmentRows.filter((row) => row.submitter_id === submitter.id);
   const attachments: Array<{ uuid: string; url: string; filename: string; content_type: string; created_at: string }> =
     ownAttachmentRows.map((row) => ({
@@ -1154,7 +1150,7 @@ pageRoutes.get('/sign/:token', async (c) => {
     }
   }
 
-  const body = signerBody({
+  return signerBody({
     token,
     submissionName: submission.name,
     submitterUuid: submitter.template_submitter_id ?? submitter.id,
@@ -1165,8 +1161,31 @@ pageRoutes.get('/sign/:token', async (c) => {
     attachments,
     schema: docs.map((doc) => ({ attachment_uuid: doc.id, name: doc.name })),
     documents: documentsMeta(submission),
+    ...overrides,
   });
-  return c.html(formPage({ title: submission.name, body }));
+}
+
+pageRoutes.get('/sign/:token', async (c) => {
+  const token = c.req.param('token');
+  const loaded = await loadSignerByToken(c.env, token);
+  if (!loaded) return c.html(notFoundPage(), 404);
+  const { submission } = loaded;
+  let { submitter } = loaded;
+
+  if (submitter.status === 'completed') {
+    return completedPageResponse(c, token, submission, submitter);
+  }
+  if (submitter.status === 'declined' || submission.status === 'declined') {
+    return declinedPageResponse(c, submission, submitter);
+  }
+
+  submitter = await markSignerOpened(c, submission, submitter);
+
+  if (!(await isSubmitterAllowedToSign(c.env, submission, submitter))) {
+    return c.html(formPage({ title: submission.name, body: awaitingBody({ submissionName: submission.name }) }));
+  }
+
+  return c.html(formPage({ title: submission.name, body: await signerFormBody(c.env, submission, submitter) }));
 });
 
 pageRoutes.get('/sign/:token/completed', async (c) => {

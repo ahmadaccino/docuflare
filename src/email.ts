@@ -382,6 +382,40 @@ export async function sendSigningEmail(env: Env, input: SigningEmailInput): Prom
   });
 }
 
+export interface PacketEmailInput {
+  to: string;
+  signerName: string;
+  packetName: string;
+  documentTitles: string[];
+  url: string;
+}
+
+/** The single invitation for a signing packet: every document listed, one link. */
+export async function sendPacketEmail(env: Env, input: PacketEmailInput): Promise<EmailSendResult> {
+  const count = input.documentTitles.length;
+  const documents = `${count} document${count === 1 ? '' : 's'}`;
+  const greeting = `Hi ${input.signerName},`;
+  const intro = `You have ${documents} to review and sign in "${input.packetName}":`;
+  const footer = 'If you were not expecting this request you can ignore this email.';
+  const text = [
+    greeting,
+    '',
+    intro,
+    ...input.documentTitles.map((title, index) => `${index + 1}. ${title}`),
+    '',
+    `Open your signing link: ${input.url}`,
+    '',
+    footer,
+  ].join('\n');
+  const html = [
+    textToHtml(`${greeting}\n\n${intro}`),
+    `<ol>${input.documentTitles.map((title) => `<li>${escapeHtml(title)}</li>`).join('')}</ol>`,
+    `<p><a href="${escapeHtml(input.url)}" style="display:inline-block;padding:12px 24px;border-radius:24px;background:#291334;color:#ffffff;text-decoration:none;font-weight:bold">Review and sign</a></p>`,
+    textToHtml(footer),
+  ].join('\n');
+  return sendEmail(env, { to: input.to, subject: `Please sign: ${input.packetName} (${documents})`, text, html });
+}
+
 export async function sendTestEmail(env: Env, to: string): Promise<EmailSendResult> {
   const config = await effectiveEmailConfig(env).catch(() => null);
   if (!config || validateEmailConfig(config, { hasCloudflareBinding: Boolean(env.SEND_EMAIL) })) {
