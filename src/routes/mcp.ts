@@ -4,6 +4,7 @@ import { verifyApiToken } from '../api-tokens';
 import { MAX_UPLOAD_BYTES } from '../documents';
 import { clientMeta, waitUntilOf, type AppBindings, type AppContext } from '../http';
 import { callTool, isKnownTool, listTools, type ToolContext } from '../mcp/tools';
+import { ACCESS_TOKEN_PREFIX, verifyOAuthAccessToken, wwwAuthenticateHeader } from '../oauth';
 
 /** Newest first: the first entry is offered when a client requests an unsupported version. */
 export const MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const;
@@ -49,14 +50,20 @@ mcpRoutes.options('/', (c) =>
 mcpRoutes.delete('/', (c) => c.body(null, 204));
 
 mcpRoutes.post('/', async (c) => {
-  const user = await authenticate(c);
-  if (!user) {
+  const auth = await authenticate(c);
+  if (!auth.user) {
+    const header = wwwAuthenticateHeader(new URL(c.req.url).origin, auth.presented ? 'invalid_token' : undefined);
     return c.json(
-      rpcError(null, RPC.invalidRequest, 'Unauthorized: send an API token as "Authorization: Bearer <token>" or "X-Auth-Token"'),
+      rpcError(
+        null,
+        RPC.invalidRequest,
+        'Unauthorized: send an API token as "Authorization: Bearer <token>" or "X-Auth-Token", or an OAuth access token obtained from /.well-known/oauth-authorization-server',
+      ),
       401,
-      { 'WWW-Authenticate': 'Bearer realm="docuflare"' },
+      { 'WWW-Authenticate': header },
     );
   }
+  const user = auth.user;
 
   const tooLarge = () => c.json(rpcError(null, RPC.invalidRequest, 'Request body is too large'), 413);
   if (Number(c.req.header('content-length') ?? 0) > MAX_BODY_BYTES) return tooLarge();
@@ -111,13 +118,23 @@ function isSupportedVersion(version: unknown): boolean {
   return (MCP_PROTOCOL_VERSIONS as readonly unknown[]).includes(version);
 }
 
-async function authenticate(c: AppContext): Promise<AuthUser | null> {
-  const bearer = /^Bearer\s+(\S+)\s*$/i.exec(c.req.header('authorization') ?? '')?.[1];
-  for (const token of [bearer, c.req.header('x-auth-token')?.trim()]) {
-    const user = token ? await verifyApiToken(c.env, token) : null;
-    if (user) return user;
+/**
+ * Dual auth for /mcp: OAuth access tokens (dfoa_...) and the existing static API tokens (ds_...).
+ * Browser session cookies are never consulted here.
+ */
+async function authenticate(c: AppContext): Promise<{ user: AuthUser | null; presented: boolean }> {
+  const authorization = c.req.header('authorization') ?? '';
+  const bearer = /^Bearer\s+(\S+)\s*$/i.exec(authorization)?.[1];
+  const headerToken = c.req.header('x-auth-token')?.trim();
+  const presented = Boolean(bearer || headerToken || authorization.trim());
+  for (const token of [bearer, headerToken]) {
+    if (!token) continue;
+    const user = token.startsWith(ACCESS_TOKEN_PREFIX)
+      ? (await verifyOAuthAccessToken(c.env, token)) ?? (await verifyApiToken(c.env, token))
+      : await verifyApiToken(c.env, token);
+    if (user) return { user, presented: true };
   }
-  return null;
+  return { user: null, presented };
 }
 
 /** Handles one JSON-RPC message; returns null for notifications and client responses. */

@@ -10,6 +10,8 @@ export interface AppBindings {
   Variables: {
     user: AuthUser;
     csrfToken: string;
+    /** Extra origins allowed in the response CSP's form-action (OAuth consent redirects). */
+    formActionOrigins?: string[];
   };
 }
 

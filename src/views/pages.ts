@@ -130,10 +130,10 @@ function searchInput(opts: { action: string; q: string; hidden?: Record<string, 
 /* Auth pages                                                          */
 /* ------------------------------------------------------------------ */
 
-export function loginBody(email = ''): string {
+export function loginBody(email = '', redirect: string | null = null): string {
   return `<div class="max-w-lg mx-auto px-2">
   <h1 class="text-4xl font-bold text-center mt-8">${esc(t('sign_in'))}</h1>
-  <form method="post" action="/login" class="space-y-6 mt-8">
+  <form method="post" action="/login" class="space-y-6 mt-8">${redirect ? `<input type="hidden" name="redirect" value="${esc(redirect)}">` : ''}
     <div class="space-y-2" dir="auto">
       <div class="form-control">
         <label for="user_email" class="label">${esc(t('email'))}</label>
@@ -148,6 +148,53 @@ export function loginBody(email = ''): string {
       <button type="submit" class="base-button">${esc(t('sign_in'))}</button>
     </div>
   </form>
+</div>`;
+}
+
+/** OAuth consent screen: an MCP client asks the signed-in user to authorize access. */
+export function oauthConsentBody(input: {
+  clientName: string;
+  redirectTarget: string;
+  email: string;
+  hidden: Record<string, string>;
+  scopeLabel: string;
+}): string {
+  const hiddenFields = Object.entries(input.hidden)
+    .map(([name, value]) => `<input type="hidden" name="${esc(name)}" value="${esc(value)}">`)
+    .join('\n        ');
+  return `<div class="max-w-lg mx-auto px-2 mt-10">
+  <div class="card bg-base-200">
+    <div class="card-body p-6 md:p-8 space-y-5">
+      <div class="flex items-center space-x-3">
+        ${logoSvg()}
+        <span class="text-2xl font-bold">DocuFlare</span>
+      </div>
+      <h1 class="text-3xl font-bold">Authorize ${esc(input.clientName)}?</h1>
+      <p class="opacity-80"><strong>${esc(input.clientName)}</strong> wants to access your DocuFlare account through the MCP server.</p>
+      <div class="rounded-2xl bg-base-100 p-4 space-y-3 text-sm">
+        <div class="flex justify-between gap-4">
+          <span class="opacity-70">Signed in as</span>
+          <span class="font-medium break-all text-right">${esc(input.email)}</span>
+        </div>
+        <div class="flex justify-between gap-4">
+          <span class="opacity-70">Returns to</span>
+          <span class="font-medium break-all text-right font-mono">${esc(input.redirectTarget)}</span>
+        </div>
+        <div class="flex justify-between gap-4">
+          <span class="opacity-70">Access</span>
+          <span class="font-medium text-right">${esc(input.scopeLabel)}</span>
+        </div>
+      </div>
+      <p class="text-sm opacity-70">Only approve if you started this from ${esc(input.clientName)} and expect it to connect to DocuFlare.</p>
+      <form method="post" action="/oauth/authorize">
+        ${hiddenFields}
+        <div class="flex flex-col-reverse md:flex-row md:justify-end gap-3 mt-2">
+          <button type="submit" name="decision" value="deny" class="white-button justify-center">Deny</button>
+          <button type="submit" name="decision" value="approve" class="base-button justify-center">Approve</button>
+        </div>
+      </form>
+    </div>
+  </div>
 </div>`;
 }
 

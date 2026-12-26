@@ -40,7 +40,7 @@ drive the whole flow through the hosted **MCP server at `/mcp`**, and react to s
   fields, audit trail, signed PDF and webhooks.
 - **AI agents via MCP.** A stateless Streamable HTTP MCP server at `/mcp` with **13 tools** lets
   Claude, Cursor, or any MCP client upload a PDF, send it for signature, create and track packets,
-  fetch signed PDFs and manage webhooks — authenticated with an API token.
+  fetch signed PDFs and manage webhooks — authenticated with an API token or OAuth 2.1.
 - **Signed webhooks.** `form.*`, `submission.*`, `template.*` and `packet.*` events delivered as JSON
   POSTs signed with the webhook's HMAC secret using DocuSeal's `X-Docuseal-Signature` header plus
   GitHub-style `X-Hub-Signature-256` and Stripe-style `Webhook-Signature`.
@@ -192,6 +192,10 @@ Point any MCP client at `https://<your-worker-url>/mcp` with your API token:
 
 See [MCP server](#mcp-server) for the tool list, transport details and curl examples.
 
+OAuth-only clients such as ChatGPT custom connectors don't need an API token: choose OAuth as the
+connector's authentication method and DocuFlare registers the client, signs you in and asks you to
+approve access. See [OAuth for OAuth-only clients](#oauth-for-oauth-only-clients-chatgpt-dots-claude).
+
 ### 10. Webhooks
 
 Go to **Settings → Webhooks**, enter an https URL, pick the events and copy the generated HMAC
@@ -330,6 +334,7 @@ src/
     submissions.ts JSON submissions API (list/create/detail/download)
     sign.ts        JSON signer API (sign page data, open, upload, submit, final PDF)
     mcp.ts         MCP Streamable HTTP endpoint (JSON-RPC, auth, CORS)
+    oauth.ts       MCP OAuth 2.1 server (well-known metadata, DCR, authorize/consent, token, revoke)
     packets.ts     Packet signing page (/packet/:token) and dashboard page (/packets/:id)
   mcp/             MCP tools (tools.ts) and PDF -> template creation (pdf-template.ts)
   safe-url.ts      https-only, public-host URL guard and capped PDF download
@@ -343,11 +348,11 @@ src/
   signing.ts       Shared signer completion (validation, audit, finalization)
   finalize.ts      Builds/stores the final signed PDF once all signers complete
   pdf/fill.ts      pdf-lib: flatten fields, merge PDFs, append audit trail page
-  auth.ts, api-tokens.ts, webhooks.ts, decline.ts, email.ts, rate-limit.ts, schemas.ts, store.ts,
+  auth.ts, api-tokens.ts, oauth.ts, webhooks.ts, decline.ts, email.ts, rate-limit.ts, schemas.ts, store.ts,
   sign-validation.ts, lib.ts, http.ts, middleware.ts, env.ts
 shared/types.ts    Shared API/data types
-migrations/        D1 SQL migrations (0001_init ... 0006_packets)
-tests/             Vitest unit tests (MCP, packets, PDF fill, validation, parity, decline/email, auth)
+migrations/        D1 SQL migrations (0001_init ... 0007_oauth)
+tests/             Vitest unit tests (MCP, OAuth, packets, PDF fill, validation, parity, decline/email, auth)
 scripts/
   build.mjs        Vite build + manifest -> src/generated-assets.ts (CSS/JS entry map)
   integration.mjs  API end-to-end check against a running instance
@@ -468,6 +473,29 @@ header:
 `X-Auth-Token: <API token>` works too. There is one token per user: generating a new one revokes the
 old one. The token has the same access as the REST API, so treat it like a password. Browser
 sessions are not accepted on `/mcp`.
+
+### OAuth for OAuth-only clients (ChatGPT, Dots, Claude)
+
+Some MCP clients cannot send a static `Authorization` header, so `/mcp` is also an OAuth 2.1
+protected resource. In ChatGPT, add a custom connector with URL `https://<your-worker-url>/mcp` and
+authentication **OAuth**. The client discovers the endpoints on its own, registers itself (Dynamic
+Client Registration), sends you to DocuFlare to sign in, and shows a consent screen to approve
+"Read and send documents for signature via MCP". Approval returns an authorization code exchanged
+for a one-hour access token plus a rotating 30-day refresh token with PKCE `S256`.
+
+What is served:
+
+- `/.well-known/oauth-protected-resource` (and `/mcp` suffix) — RFC 9728 protected-resource metadata.
+- `/.well-known/oauth-authorization-server` and `/.well-known/openid-configuration` — RFC 8414 metadata.
+- `POST /oauth/register` — RFC 7591 dynamic client registration (public and confidential clients).
+- `GET`/`POST /oauth/authorize` — sign-in redirect, consent screen and code issuance.
+- `POST /oauth/token` — authorization-code (PKCE S256) and refresh-token grants.
+- `POST /oauth/revoke` — RFC 7009 token revocation.
+
+The `/mcp` 401 response advertises `WWW-Authenticate: Bearer realm="docuflare",
+resource_metadata="https://<your-worker-url>/.well-known/oauth-protected-resource"`, which is how
+clients like ChatGPT find the flow. Static API tokens keep working unchanged for clients that can
+send headers: there is no need to regenerate anything, and existing tokens are never modified.
 
 ```sh
 curl "https://<your-worker-url>/mcp" \

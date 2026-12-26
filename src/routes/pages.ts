@@ -22,7 +22,7 @@ import {
 } from '../compat';
 import { storePdfDocument } from '../documents';
 import { clientMeta, waitUntilOf, type AppBindings } from '../http';
-import { base64Encode, newId, nowIso, randomToken, safeJsonParse } from '../lib';
+import { base64Encode, newId, nowIso, randomToken, safeJsonParse, safeRedirectPath } from '../lib';
 import { signerFieldsFor, isSubmitterAllowedToSign, submitSignerValues } from '../signing';
 import { createSubmission } from '../submission-create';
 import { declineSubmitter } from '../decline';
@@ -208,15 +208,16 @@ pageRoutes.get('/templates/new', async (c) => {
 });
 
 pageRoutes.get('/login', async (c) => {
+  const redirect = safeRedirectPath(c.req.query('redirect'));
   const user = await getSessionUser(c);
-  if (user) return c.redirect('/', 302);
+  if (user) return c.redirect(redirect ?? '/', 302);
   if ((await countUsers(c.env)) === 0) return c.redirect('/setup', 302);
   return c.html(
     standardPage({
       title: AUTH_PAGE_TITLE,
       user: null,
       path: '/login',
-      body: loginBody(),
+      body: loginBody('', redirect),
       flash: queryFlash(c),
     }),
   );
@@ -226,6 +227,7 @@ pageRoutes.post('/login', async (c) => {
   const form = await readUrlEncoded(c);
   const email = (form.get('email') ?? '').trim().toLowerCase();
   const password = form.get('password') ?? '';
+  const redirect = safeRedirectPath(form.get('redirect'));
   const ip = clientIpFromHeaders(c.req.raw.headers);
 
   const renderLogin = (message: string, status: 200 | 429) =>
@@ -234,7 +236,7 @@ pageRoutes.post('/login', async (c) => {
         title: AUTH_PAGE_TITLE,
         user: null,
         path: '/login',
-        body: loginBody(email),
+        body: loginBody(email, redirect),
         flash: { type: 'alert', message },
       }),
       status,
@@ -255,7 +257,7 @@ pageRoutes.post('/login', async (c) => {
   }
   await clearLoginFailures(c.env.DB, { ip, email });
   await createSession(c, user.id);
-  return c.redirect('/', 303);
+  return c.redirect(redirect ?? '/', 303);
 });
 
 pageRoutes.get('/setup', async (c) => {

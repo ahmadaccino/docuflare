@@ -62,3 +62,19 @@ export function safeJsonParse<T>(raw: string, fallback: T): T {
 export function truncate(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
+
+/**
+ * Accepts only same-origin relative paths for post-login redirects. Anything that could leave the
+ * site (absolute URLs, protocol-relative `//host`, backslashes, schemes, control characters) or
+ * anything that is not a single leading slash returns null so the caller can fall back to `/`.
+ */
+export function safeRedirectPath(raw: string | null | undefined): string | null {
+  if (!raw || raw.length > 2048) return null;
+  if (!raw.startsWith('/')) return null;
+  if (raw.startsWith('//')) return null;
+  if (raw.includes('\\')) return null;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return null;
+  // Reject a scheme smuggled in after a leading slash sequence such as "/\t/evil" or "/ /evil".
+  if (/^\/\s/.test(raw)) return null;
+  return raw;
+}

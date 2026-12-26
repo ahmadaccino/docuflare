@@ -4,6 +4,7 @@ import { templateRoutes } from './routes/templates';
 import { submissionRoutes, submitterRoutes } from './routes/submissions';
 import { signRoutes } from './routes/sign';
 import { mcpRoutes } from './routes/mcp';
+import { oauthRoutes } from './routes/oauth';
 import { packetRoutes } from './routes/packets';
 import { pageRoutes } from './routes/pages';
 import { notFoundPage } from './views/layout';
@@ -21,6 +22,8 @@ app.route('/api/submissions', submissionRoutes);
 app.route('/api/submitters', submitterRoutes);
 app.route('/api/sign', signRoutes);
 app.route('/mcp', mcpRoutes);
+// MCP OAuth 2.1 authorization server (well-known metadata, DCR, authorize, token, revoke).
+app.route('/', oauthRoutes);
 app.route('/', packetRoutes);
 app.route('/', pageRoutes);
 

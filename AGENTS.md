@@ -29,7 +29,9 @@ Conventions for working in this repository (DocuFlare — Cloudflare port of Doc
     `src/submission-create.ts` is the single owner of submission creation + signing links;
     `src/packets.ts` groups submissions into packets (status is always derived from the submissions);
     `src/documents.ts` owns PDF validation/storage; `src/routes/mcp.ts` + `src/mcp/` are the MCP server
-    (`/mcp`, API-token auth only), which reuses those owners.
+    (`/mcp`, static API-token or OAuth 2.1 bearer auth), which reuses those owners; `src/oauth.ts` +
+    `src/routes/oauth.ts` are the MCP OAuth authorization server (well-known metadata, dynamic client
+    registration, consent, PKCE S256 token exchange, revocation).
   - `migrations/` — D1 SQL migrations. Append new numbered files; never edit an applied migration.
     Keep migrations additive on the live instance (never DELETE/DROP/reseed remote data).
   - `tests/` — Vitest unit tests; `scripts/integration.mjs` — JSON API e2e against a running

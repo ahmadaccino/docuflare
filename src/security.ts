@@ -47,8 +47,21 @@ export function injectCsrfIntoHtml(html: string, token: string): string {
   return out;
 }
 
-/** Security headers suitable for the port: pdf.js workers, blob images and data URLs are allowed. */
-export function applySecurityHeaders(headers: Headers, url: string): void {
+/**
+ * Security headers suitable for the port: pdf.js workers, blob images and data URLs are allowed.
+ * `extraFormAction` adds specific origins to form-action (used only by the OAuth consent page so
+ * the Approve/Deny POST can redirect to the client's validated redirect_uri).
+ */
+export function applySecurityHeaders(headers: Headers, url: string, extraFormAction: string[] = []): void {
+  const formAction = new Set<string>(["'self'"]);
+  for (const candidate of extraFormAction) {
+    try {
+      const origin = new URL(candidate).origin;
+      if (origin && origin !== 'null') formAction.add(origin);
+    } catch {
+      // Ignore malformed origins.
+    }
+  }
   headers.set(
     'Content-Security-Policy',
     [
@@ -62,7 +75,7 @@ export function applySecurityHeaders(headers: Headers, url: string): void {
       "media-src 'self' blob:",
       "object-src 'none'",
       "base-uri 'self'",
-      "form-action 'self'",
+      `form-action ${[...formAction].join(' ')}`,
       "frame-ancestors 'none'",
     ].join('; '),
   );
@@ -91,7 +104,15 @@ export const securityMiddleware: MiddlewareHandler<AppBindings> = async (c, next
   // /mcp authenticates every call with an API token header and never reads cookies, so it neither
   // needs a CSRF check nor should hand MCP clients a CSRF cookie.
   const isMcp = path === '/mcp';
-  const token = isMcp ? '' : ensureCsrfToken(c);
+  // Cookieless machine endpoints for the MCP OAuth flow: same treatment as /mcp. Browsers never
+  // drive these with ambient session credentials (POST /oauth/authorize below keeps CSRF).
+  const isOAuthMachine =
+    path === '/oauth/register' ||
+    path === '/oauth/token' ||
+    path === '/oauth/revoke' ||
+    path.startsWith('/.well-known/');
+  const isMachine = isMcp || isOAuthMachine;
+  const token = isMachine ? '' : ensureCsrfToken(c);
 
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
     const contentType = (c.req.header('content-type') ?? '').toLowerCase();
@@ -101,7 +122,7 @@ export const securityMiddleware: MiddlewareHandler<AppBindings> = async (c, next
     // POST, which is a browser form post and must present the double-submit CSRF token.
     const isSignerDecline = /^\/sign\/[^/]+\/decline$/.test(path);
     const exempt =
-      isMcp ||
+      isMachine ||
       path.startsWith('/api/') ||
       ((path.startsWith('/s/') || path.startsWith('/sign/')) && !isSignerDecline) ||
       contentType.includes('application/json');
@@ -129,7 +150,7 @@ export const securityMiddleware: MiddlewareHandler<AppBindings> = async (c, next
   const contentType = res.headers.get('content-type') ?? '';
   let body: BodyInit | null | undefined = res.body;
   const headers = new Headers(res.headers);
-  if (!isMcp && contentType.includes('text/html')) {
+  if (!isMachine && contentType.includes('text/html')) {
     try {
       const html = await res.clone().text();
       const rewritten = injectCsrfIntoHtml(html, token);
@@ -143,7 +164,7 @@ export const securityMiddleware: MiddlewareHandler<AppBindings> = async (c, next
     }
   }
   // ASSETS responses have immutable headers; always build a fresh Response with cloned headers.
-  applySecurityHeaders(headers, c.req.url);
+  applySecurityHeaders(headers, c.req.url, c.get('formActionOrigins') ?? []);
   c.res = new Response(c.req.method === 'HEAD' ? null : body, {
     status: res.status,
     statusText: res.statusText,
