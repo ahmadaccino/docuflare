@@ -547,6 +547,23 @@ All **13** tools:
 Bad arguments and failed operations come back as tool results with `isError: true`. The MCP server is
 stateless: there are no sessions to resume.
 
+### Agent Skill
+
+DocuFlare ships an installable Agent Skill (`skills/docuflare/SKILL.md`) that teaches an agent how
+to use this MCP server — connecting with a static token or OAuth, sending PDFs and packets,
+templates, status checks, downloads, webhooks and field placement. Install it with the `skills`
+CLI:
+
+```bash
+npx skills add ahmadaccino/docuflare
+```
+
+The skill is a plain `SKILL.md` directory, so it also works by copying
+`skills/docuflare/` into `.agents/skills/` (Codex and other Agent Skills clients),
+`.claude/skills/` (Claude Code), or the skills directory of your agent (for example Cursor's or
+OpenClaw's). It uses `https://<your-worker-url>/mcp` as a placeholder, so it works with any
+self-hosted deployment.
+
 ## Signing packets
 
 A packet sends several documents to the same people at once. Each signer gets **one email with one link**,
