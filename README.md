@@ -555,8 +555,11 @@ templates, status checks, downloads, webhooks and field placement. Install it wi
 CLI:
 
 ```bash
-npx skills add ahmadaccino/docuflare
+npx skills add ahmadaccino/docuflare --skill docuflare
 ```
+
+`--skill docuflare` installs just the DocuFlare skill, skipping the internal development skills
+that live in this repo.
 
 The skill is a plain `SKILL.md` directory, so it also works by copying
 `skills/docuflare/` into `.agents/skills/` (Codex and other Agent Skills clients),
